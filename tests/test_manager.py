@@ -1368,6 +1368,58 @@ class TransactionTests(unittest.TestCase):
 
 
 class MacCodeSigningTests(unittest.TestCase):
+    def test_homebrew_cli_resolves_literal_binary_without_running_wrapper(self):
+        with (tempfile.TemporaryDirectory(prefix="agy brew ") as tmp,
+              mock.patch.object(manager.sys, "platform", "darwin"),
+              mock.patch.object(manager.subprocess, "run", side_effect=AssertionError("wrapper executed"))):
+            wrapper = os.path.join(tmp, ".homebrew-command-wrappers", "agy")
+            binary = os.path.join(tmp, "antigravity")
+            os.makedirs(os.path.dirname(wrapper))
+            _write(binary, _minimal_macho())
+            entry = os.path.join(tmp, "agy")
+            if not _try_symlink(wrapper, entry):
+                entry = wrapper
+            cli = dict(manager.SPEC["cli"], find=lambda: [entry])
+            shell_binary = binary.replace(os.sep, "/")
+            for prefix in ('AGY_CLI_DISABLE_AUTO_UPDATE="true" ', ""):
+                with self.subTest(prefix=prefix):
+                    source = f'#!/bin/bash\n{prefix}exec "{shell_binary}"  "$@"\n'.encode()
+                    _write(wrapper, source)
+                    with mock.patch.dict(manager.SPEC, {"cli": cli}):
+                        self.assertEqual(manager.state("cli"), (os.path.realpath(binary), "unknown"))
+                        self.assertEqual(manager.resolve("cli", entry), os.path.realpath(binary))
+                    with open(wrapper, "rb") as f:
+                        self.assertEqual(f.read(), source)
+                    with open(binary, "rb") as f:
+                        self.assertEqual(f.read(), _minimal_macho())
+            with mock.patch.object(manager.sys, "platform", "linux"):
+                self.assertEqual(manager.resolve("cli", entry), entry)
+
+    def test_homebrew_cli_leaves_unresolved_or_dynamic_wrappers_blocked(self):
+        with (tempfile.TemporaryDirectory() as tmp,
+              mock.patch.object(manager.sys, "platform", "darwin"),
+              mock.patch.object(manager.subprocess, "run", side_effect=AssertionError("wrapper executed"))):
+            wrapper = os.path.join(tmp, ".homebrew-command-wrappers", "agy")
+            binary = os.path.join(tmp, "antigravity")
+            os.makedirs(os.path.dirname(wrapper))
+            _write(binary, _minimal_macho())
+            outside = os.path.join(tmp, "outside", "antigravity")
+            os.makedirs(os.path.dirname(outside))
+            _write(outside, _minimal_macho())
+            for command in (f'exec "{binary}.missing" "$@"',
+                            f'exec "{outside}" "$@"',
+                            f'exec "{binary}" "$@"; exit 0',
+                            f'exec "{binary}" "$@"\nexit 0',
+                            'exec "$(touch sentinel)" "$@"',
+                            'exec "$AGY_BINARY" "$@"',
+                            'exec "unterminated',
+                            'exit 0'):
+                with self.subTest(command=command):
+                    _write(wrapper, f"#!/bin/bash\n{command}\n".encode())
+                    self.assertEqual(manager.resolve("cli", wrapper), wrapper)
+                    self.assertEqual(manager.gate_status(wrapper, manager.CLI_GATE)[0],
+                                     manager.HOMEBREW_WRAPPER_STATUS)
+
     def test_macos_patch_rejects_homebrew_command_wrapper_before_write_probe(self):
         with (tempfile.TemporaryDirectory() as tmp,
               mock.patch.object(manager.sys, "platform", "darwin"),
