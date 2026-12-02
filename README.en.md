@@ -130,6 +130,8 @@ The patcher neutralizes local eligibility checks and directs each client into it
 >
 > On Linux, autodetection scans standard installation prefixes (such as `/opt`, `/usr/share`, `/usr/lib`, `~/.local/share`, `~/.local/bin`, and the launcher directories of `antigravity` and `antigravity-ide` in `PATH`). On macOS, it scans `.app` bundles under `/Applications` and `~/Applications` (the binaries live inside `Contents/Resources/`); after patching, signatures are refreshed from the inside out and the shared bundle is signed only after all selected targets. For `extension`, autodetection scans `~/.gemini/bin/`, ignoring `PATH`. For non-standard locations, specify the executable paths manually via command line options (e.g., `--path-cli` or `--path-extension`). Ensure the applications are closed before patching to prevent file locking issues. Account management and quota tracking (`accounts`) support Windows login snapshots; macOS supports isolated desktop profiles.
 
+> When the CLI is installed through Homebrew, `agy` may be a shell wrapper. The manager reads it without executing it and uses the referenced `antigravity` binary from the same Caskroom version directory. If the wrapper is not recognized or the binary is missing, the wrapper remains blocked: specify the actual binary with `--path-cli`. The manager never patches the wrapper itself.
+
 ---
 
 ## <a id="accounts"></a>👥 Account Profiles & Quota Monitoring
