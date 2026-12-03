@@ -264,21 +264,29 @@ class ExecutableRangeTests(unittest.TestCase):
 class ExtensionTests(unittest.TestCase):
     @staticmethod
     def hub_code():
-        # agy 1.3.0 Windows x64, PersonalAuthValidator.Validate at 0x289100a.
-        # Original SHA256: c1b0001989c4051a41f5104484de182db5014fa155053c8088baacf1663063bf.
-        return bytes.fromhex("80780800743b488b54247048895060")
+        # agy 1.5.22 Windows x64, PersonalAuthValidator.Validate gate at 0x2656a14.
+        # Original SHA256: 8e631bf61272f62311feae6e02bb4981e086b1186a460d05c9e11959090a5fe3.
+        return bytes.fromhex("80780800743e488b54247848895060")
 
     @classmethod
     def binary(cls, shared=False):
         code = cls.hub_code()
         if shared:
-            # CLI 1.4.0 Windows x64 gate; the shared validator layout is unchanged.
+            # CLI 1.4.0 Windows x64 gate; also recognized in agy 1.5.22.
             code = bytes.fromhex(
                 "4885c90f841e020000807908000f85140200004889c890e81bdbfcff"
                 "48898424e000000048899c24e800000048898c24f0000000") + b"\x90" * 7 + code
         image = bytearray(_minimal_pe(code=code))
         struct.pack_into("<I", image, 0x98 + 16, 0x80)
         return image
+
+    def test_current_extension_x64_signature_and_patch(self):
+        source = self.hub_code()
+        state, offset, gate = manager.EXTENSION_GATE.resolve(source, arch="x64")
+        self.assertEqual((state, offset, gate), ("unpatched", 0, manager.EXTENSION_GATE_X64))
+        patched = gate.fix + source[len(gate.fix):]
+        self.assertEqual(manager.EXTENSION_GATE.resolve(patched, arch="x64"),
+                         ("patched", 0, gate))
 
     def test_discovery_uses_extension_install_directory_on_each_platform(self):
         with tempfile.TemporaryDirectory() as home:
@@ -316,7 +324,6 @@ class ExtensionTests(unittest.TestCase):
                 self.assertEqual(manager.main(["patch", *order, *args]), 0)
                 for target in order:
                     self.assertEqual(manager.SPEC[target]["status"](path)[0], "patched")
-                self.assertEqual(manager.gate_status(path, manager.MANAGER_GATE)[0], "patched")
                 self.assertEqual(manager.main(["status", "extension", *args]), 0)
                 self.assertEqual(manager.main(["patch", "extension", *args]), 0)
                 with open(path + manager.BAK, "rb") as f:
@@ -328,7 +335,7 @@ class ExtensionTests(unittest.TestCase):
                     self.assertEqual(f.read(), original)
 
     def test_failed_second_gate_restores_first_gate_and_preserves_clean_backup(self):
-        for first, second, gate in (("cli", "extension", manager.MANAGER_GATE_X64),
+        for first, second, gate in (("cli", "extension", manager.EXTENSION_GATE_X64),
                                     ("extension", "cli", manager.CLI_GATE_X64)):
             with (self.subTest(first=first), tempfile.TemporaryDirectory() as tmp,
                   contextlib.redirect_stdout(io.StringIO())):
@@ -347,31 +354,32 @@ class ExtensionTests(unittest.TestCase):
                     self.assertEqual(f.read(), original)
 
     def test_shared_binary_rejects_missing_or_mismatched_backup(self):
-        for backup_kind in ("missing", "mismatched", "already_patched"):
-            with (self.subTest(backup=backup_kind), tempfile.TemporaryDirectory() as tmp,
-                  contextlib.redirect_stdout(io.StringIO())):
-                path = os.path.join(tmp, "agy.exe")
-                original = self.binary(shared=True)
-                _write(path, original)
-                overrides = {"cli": path, "extension": path}
-                self.assertEqual(manager.run("patch", ["cli"], overrides), 0)
-                if backup_kind == "missing":
-                    os.unlink(path + manager.BAK)
-                elif backup_kind == "mismatched":
-                    with open(path, "r+b") as f:
-                        f.seek(-1, os.SEEK_END); f.write(b"X")
-                with open(path, "rb") as f:
-                    before = f.read()
-                if backup_kind == "already_patched":
-                    _write(path + manager.BAK, before)
-                self.assertEqual(manager.run("patch", ["extension"], overrides), 1)
-                with open(path, "rb") as f:
-                    self.assertEqual(f.read(), before)
-                if backup_kind == "missing":
-                    self.assertFalse(os.path.exists(path + manager.BAK))
-                else:
-                    with open(path + manager.BAK, "rb") as f:
-                        self.assertEqual(f.read(), before if backup_kind == "already_patched" else original)
+        for first, second in (("cli", "extension"), ("extension", "cli")):
+            for backup_kind in ("missing", "mismatched", "already_patched"):
+                with (self.subTest(first=first, backup=backup_kind), tempfile.TemporaryDirectory() as tmp,
+                      contextlib.redirect_stdout(io.StringIO())):
+                    path = os.path.join(tmp, "agy.exe")
+                    original = self.binary(shared=True)
+                    _write(path, original)
+                    overrides = {"cli": path, "extension": path}
+                    self.assertEqual(manager.run("patch", [first], overrides), 0)
+                    if backup_kind == "missing":
+                        os.unlink(path + manager.BAK)
+                    elif backup_kind == "mismatched":
+                        with open(path, "r+b") as f:
+                            f.seek(-1, os.SEEK_END); f.write(b"X")
+                    with open(path, "rb") as f:
+                        before = f.read()
+                    if backup_kind == "already_patched":
+                        _write(path + manager.BAK, before)
+                    self.assertEqual(manager.run("patch", [second], overrides), 1)
+                    with open(path, "rb") as f:
+                        self.assertEqual(f.read(), before)
+                    if backup_kind == "missing":
+                        self.assertFalse(os.path.exists(path + manager.BAK))
+                    else:
+                        with open(path + manager.BAK, "rb") as f:
+                            self.assertEqual(f.read(), before if backup_kind == "already_patched" else original)
 
     def test_changed_target_after_backup_is_rejected_before_write(self):
         with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
