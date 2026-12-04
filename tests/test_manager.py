@@ -195,6 +195,22 @@ class GateStateTests(unittest.TestCase):
         self.assertEqual(manager.MANAGER_GATE.resolve(patched, arch="x64"),
                          ("patched", 0, gate))
 
+    def test_manager_2_38_0_x64_signature_and_patch(self):
+        # Manager 2.38.0 Windows x64 language_server.exe, file offset
+        # 0x33865f4, SHA256
+        # 4faa9277c25164c81036012c6aa1c8ebfa49e1aa482f51a0ba64cd5ef0bf9fd4.
+        # The token is attached from [rsp+0x78]; the 2.19.1 layout is gone.
+        source = bytes.fromhex("80780800743e488b54247848895060")
+        state, offset, gate = manager.MANAGER_GATE.resolve(source, arch="x64")
+        self.assertEqual((state, offset, gate),
+                         ("unpatched", 0, manager.MANAGER_GATE_X64_78))
+        patched = gate.fix + source[len(gate.fix):]
+        self.assertEqual(manager.MANAGER_GATE.resolve(patched, arch="x64"),
+                         ("patched", 0, gate))
+        # The older 2.19.1 context is a different site, not a second match.
+        with self.assertRaises(manager.SignatureNotFound):
+            manager.MANAGER_GATE_X64.resolve(source, arch="x64")
+
     def test_current_manager_arm64_signature_and_patch(self):
         # Manager 2.19.1 Linux ELF ARM64, file offset 0x6bd13e0, SHA256
         # 6f738eba385f68d66c83dfd50546346a30688422d364fa398d2f9155586853da.

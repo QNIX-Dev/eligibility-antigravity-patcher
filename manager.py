@@ -667,6 +667,17 @@ MANAGER_GATE_X64 = Gate(rb"\x80\x78\x08\x00\x74.\x48\x8b\x54\x24\x70\x48\x89\x50
                         rb"\xc6\x40\x08\x01\x90\x90\x48\x8b\x54\x24\x70\x48\x89\x50\x60",
                         b"\xc6\x40\x08\x01\x90\x90", desc="hasValidAuth=true", arch="x64")
 
+# Manager 2.38.0 Windows x64 (agy 1.5.22 hub has the same layout): the
+# AuthResult fields moved, so the token is attached from [rsp+0x78] instead
+# of [rsp+0x70]. The gate itself, the patch bytes and their length are
+# unchanged, so offsets, backups and restore stay comparable. Both x64
+# layouts are kept: installed builds differ by update channel, and the two
+# signatures cannot match the same binary.
+MANAGER_GATE_X64_78 = Gate(rb"\x80\x78\x08\x00\x74.\x48\x8b\x54\x24\x78\x48\x89\x50\x60",
+                           rb"\xc6\x40\x08\x01\x90\x90\x48\x8b\x54\x24\x78\x48\x89\x50\x60",
+                           b"\xc6\x40\x08\x01\x90\x90", desc="hasValidAuth=true (rsp+0x78)",
+                           arch="x64")
+
 # Manager 2.19.1 Linux arm64: verified against the archive's language_server.
 # Force hasValidAuth and remove the token-attachment branch.
 #   ldrb w3,[x0,#8] ; tbz w3,#0,skip  ->  mov w3,#1 ; strb w3,[x0,#8]
@@ -679,7 +690,8 @@ MANAGER_GATE_ARM64 = Gate(rb"\x03\x20\x40\x39[\x03\x23\x43\x63\x83\xa3\xc3\xe3].
                           b"\x23\x00\x80\x52\x03\x20\x00\x39", desc="hasValidAuth=true (arm64)",
                           arch="arm64")
 
-MANAGER_GATE = MultiGate(MANAGER_GATE_X64, MANAGER_GATE_ARM64, desc="hasValidAuth=true")
+MANAGER_GATE = MultiGate(MANAGER_GATE_X64, MANAGER_GATE_X64_78, MANAGER_GATE_ARM64,
+                         desc="hasValidAuth=true")
 
 # Extension 1.7.0 uses agy 1.3.0 --hub: its verified Windows x64 validator
 # has the same cmp/je and token-attachment instructions as Manager 2.19.1.
