@@ -1,0 +1,86 @@
+name: Signatures
+
+on:
+  push:
+    paths:
+      - "manager.py"
+      - "signatures.json"
+      - "tools/**"
+      - "tests/**"
+      - ".github/workflows/signatures.yml"
+  pull_request:
+    paths:
+      - "manager.py"
+      - "signatures.json"
+      - "tools/**"
+      - "tests/**"
+      - ".github/workflows/signatures.yml"
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Compile and test
+        run: |
+          python -m py_compile manager.py tests/test_manager.py tools/signatures.py tools/refresh_signatures.py
+          python -m unittest discover -s tests -v
+      - name: Verify committed manifest
+        run: python tools/signatures.py verify signatures.json
+
+  refresh:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    needs: verify
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Import signing key
+        id: signing
+        env:
+          SIGNING_KEY: ${{ secrets.SIGNATURE_SIGNING_KEY }}
+        run: |
+          if [ -z "$SIGNING_KEY" ]; then
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::SIGNATURE_SIGNING_KEY is not configured; skipping signature refresh"
+            exit 0
+          fi
+          umask 077
+          printf '%s\n' "$SIGNING_KEY" > "$RUNNER_TEMP/signing-key.pem"
+          echo "available=true" >> "$GITHUB_OUTPUT"
+      - name: Refresh signatures from official builds
+        if: steps.signing.outputs.available == 'true'
+        run: |
+          python tools/refresh_signatures.py \
+            --key "$RUNNER_TEMP/signing-key.pem" \
+            --out signatures.json \
+            --unsigned-out "$RUNNER_TEMP/signatures.unsigned.json"
+      - name: Re-run tests with refreshed manifest
+        if: steps.signing.outputs.available == 'true'
+        run: |
+          python -m py_compile manager.py tests/test_manager.py tools/signatures.py tools/refresh_signatures.py
+          python -m unittest discover -s tests -v
+          python tools/signatures.py verify signatures.json
+      - name: Commit refreshed signatures
+        if: steps.signing.outputs.available == 'true'
+        run: |
+          if git diff --quiet -- signatures.json; then
+            echo "signatures.json is already up to date"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add signatures.json
+          git commit -m "chore: refresh signed signatures"
+          git push
