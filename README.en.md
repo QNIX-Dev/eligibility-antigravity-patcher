@@ -106,7 +106,7 @@ Runs purely on the Python Standard Library (no installation required). Ideal for
 | `python manager.py patch <cli\|manager\|ide\|extension>` | Patch only the specified applications. |
 | `python manager.py signatures update` | Download and verify the signed signature manifest (optional; built-ins are used on failure). |
 | `python manager.py signatures status` | Show the active signature source, versions, and downloaded gate count. |
-| `python manager.py accounts <scope> <action> [options]` | Manage account profiles (Windows & macOS) and inspect quotas (details below). |
+| `python manager.py accounts <scope> <action> [options]` | Manage account profiles (Windows, macOS, and IDE profiles on Linux) and inspect quotas (details below). |
 
 > [!TIP]
 > If your application is installed in a custom directory, you can override automatic detection by passing the path manually:
@@ -130,6 +130,30 @@ Runs purely on the Python Standard Library (no installation required). Ideal for
 >
 > The exception weakens library loading checks for this executable only, rather than globally. Successful `codesign --verify` confirms the signature but does not guarantee that the app launches. Test patching, launching, and subsequent restoration on a separate `.app` copy; full launch validation requires macOS.
 
+#### Typical Workflow
+
+1. Close Antigravity, the CLI, and the IDE before modifying files.
+2. Refresh the signed manifest, especially after updating the applications:
+   ```bash
+   python manager.py signatures update
+   ```
+3. Check which applications were found and their current state:
+   ```bash
+   python manager.py status
+   ```
+4. Patch all detected applications or only the selected ones:
+   ```bash
+   python manager.py patch
+   # or: python manager.py patch cli manager extension
+   ```
+5. Launch the application and verify sign-in.
+6. To restore the originals:
+   ```bash
+   python manager.py restore
+   ```
+
+If an application reports `unknown`, is not found, or its signature does not match, nothing is written. Update the application to the latest version, run `signatures update`, and check again.
+
 #### Signature Updates
 
 The patcher can receive new signatures without updating the script itself. `signatures.json` is signed with RSA-3072/SHA-256; before use, the signature, schema, targets, architectures, and every regular-expression gate are validated.
@@ -146,6 +170,14 @@ The downloaded manifest is cached at `~/.config/eligibility-antigravity-patcher/
 
 ```bash
 python manager.py --update-signatures patch
+```
+
+The manifest source can be overridden for local testing or a corporate mirror:
+
+```bash
+AGY_MANAGER_SIGNATURES=/path/to/signatures.json python manager.py status   # local cache
+AGY_MANAGER_SIGNATURES=off python manager.py patch                        # built-in signatures only
+AGY_MANAGER_SIGNATURES_URL=https://example.com/signatures.json python manager.py signatures update
 ```
 
 The interactive menu exposes the same action as **Update signatures**. Automatic manifest generation from official builds and signing are implemented by `tools/signatures.py` and `tools/refresh_signatures.py`; the ready workflow lives in `.github/workflows/signatures.yml`. The private signing key is never stored in the repository — CI receives it through the `SIGNATURE_SIGNING_KEY` secret.
@@ -177,7 +209,7 @@ The patcher neutralizes local eligibility checks and directs each client into it
 
 ## <a id="accounts"></a>👥 Account Profiles & Quota Monitoring
 
-Enables seamless multi-account workflows without browser-based re-authentication: on Windows via fast offline session switching and quota monitoring; on macOS via isolated desktop application profiles.
+Enables seamless multi-account workflows without browser-based re-authentication: on Windows via fast offline session switching and quota monitoring; on macOS via isolated desktop application profiles; on Linux via saved and switchable IDE profiles.
 
 ### macOS: Independent Desktop Profiles
 
