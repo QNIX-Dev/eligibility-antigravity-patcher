@@ -1,0 +1,182 @@
+{
+  "entries": [
+    {
+      "arch": "arm64",
+      "desc": "hasValidAuth=true (arm64)",
+      "fix": "IwCAUgMgADk=",
+      "offset": 0,
+      "patched": "XHgyM1x4MDBceDgwXHg1Mlx4MDNceDIwXHgwMFx4MzlceGUzXHgxM1x4NDhceGE5XHgwM1x4MTBceDA2XHhhOQ==",
+      "platform": "linux",
+      "sha256": "d54c5525f4c312f697d3397f46e4e09f6dc6f52700900a9edd213fed4bde41ec",
+      "sig": "XHgwM1x4MjBceDQwXHgzOVtceDAzXHgyM1x4NDNceDYzXHg4M1x4YTNceGMzXHhlM10uW1x4MDAtXHgwN11ceDM2XHhlM1x4MTNceDQ4XHhhOVx4MDNceDEwXHgwNlx4YTk=",
+      "target": "manager",
+      "version": "2.38.0-4725664708952064"
+    },
+    {
+      "arch": "x64",
+      "desc": "hasValidAuth=true",
+      "fix": "xkAIAZCQ",
+      "offset": 0,
+      "patched": "XHhjNlx4NDBceDA4XHgwMVx4OTBceDkwXHg0OFx4OGJceDU0XHgyNFx4NzhceDQ4XHg4OVx4NTBceDYwXHg0OFx4OGJceDk0XHgyNFx4ODBceDAwXHgwMFx4MDBceDQ4XHg4OVx4NTBceDY4",
+      "platform": "linux",
+      "sha256": "d1bd1a7b41e6e55a0680a2a4fd967307510a014046456b8ed0d6fe30ffed1607",
+      "sig": "XHg4MFx4NzhceDA4XHgwMFx4NzQuXHg0OFx4OGJceDU0XHgyNFx4NzhceDQ4XHg4OVx4NTBceDYwXHg0OFx4OGJceDk0XHgyNFx4ODBceDAwXHgwMFx4MDBceDQ4XHg4OVx4NTBceDY4",
+      "target": "manager",
+      "version": "2.38.0-4725664708952064"
+    },
+    {
+      "arch": "x64",
+      "desc": "eligibility screen off (x64)",
+      "fix": "SIXJkA==",
+      "offset": 9,
+      "patched": "XHg0OFx4ODVceGM5XHgwZlx4ODQuLi4uXHg0OFx4ODVceGM5XHg5MFx4MGZceDg1Li4uLlx4NDhceDg5XHhjOFx4OTBceGU4Li4uLlx4NDhceDg5XHg4NFx4MjRceGUwXHgwMFx4MDBceDAwXHg0OFx4ODlceDljXHgyNFx4ZThceDAwXHgwMFx4MDBceDQ4XHg4OVx4OGNceDI0XHhmMFx4MDBceDAwXHgwMA==",
+      "platform": "linux",
+      "sha256": "4ac9bb6eb4814e0e9ecaa24b0b053214274cf17913e0395b288ed787f7fb29b9",
+      "sig": "XHg0OFx4ODVceGM5XHgwZlx4ODQuLi4uXHg4MFx4NzlceDA4XHgwMFx4MGZceDg1Li4uLlx4NDhceDg5XHhjOFx4OTBceGU4Li4uLlx4NDhceDg5XHg4NFx4MjRceGUwXHgwMFx4MDBceDAwXHg0OFx4ODlceDljXHgyNFx4ZThceDAwXHgwMFx4MDBceDQ4XHg4OVx4OGNceDI0XHhmMFx4MDBceDAwXHgwMA==",
+      "target": "cli",
+      "version": "1.5.24"
+    },
+    {
+      "arch": "x64",
+      "desc": "hasValidAuth=true",
+      "fix": "xkAIAZCQ",
+      "offset": 0,
+      "patched": "XHhjNlx4NDBceDA4XHgwMVx4OTBceDkwXHg0OFx4OGJceDU0XHgyNFx4NzhceDQ4XHg4OVx4NTBceDYwXHg0OFx4OGJceDk0XHgyNFx4ODBceDAwXHgwMFx4MDBceDQ4XHg4OVx4NTBceDY4",
+      "platform": "linux",
+      "sha256": "4ac9bb6eb4814e0e9ecaa24b0b053214274cf17913e0395b288ed787f7fb29b9",
+      "sig": "XHg4MFx4NzhceDA4XHgwMFx4NzQuXHg0OFx4OGJceDU0XHgyNFx4NzhceDQ4XHg4OVx4NTBceDYwXHg0OFx4OGJceDk0XHgyNFx4ODBceDAwXHgwMFx4MDBceDQ4XHg4OVx4NTBceDY4",
+      "target": "extension",
+      "version": "1.5.24"
+    },
+    {
+      "accept": "cli_arm64_context",
+      "arch": "arm64",
+      "desc": "eligibility screen off (arm64)",
+      "fix": "IgCAUg==",
+      "offset": 0,
+      "patched": "XHgyMlx4MDBceDgwXHg1MltceDAyXHgyMlx4NDJceDYyXHg4Mlx4YTJceGMyXHhlMl0uW1x4MDAtXHgwN11ceDM3Li4uW1x4OTQtXHg5N11ceGUwXHg4N1x4MGVceGE5XHhlMlx4OGZceDBmXHhhOVx4ZTRceDk3XHgxMFx4YTlceGU2XHg5Zlx4MTFceGE5",
+      "platform": "linux",
+      "sha256": "45e92688302e5faa4048505b5b41d09f6fd8501df5249fbe4c45785cd98e42c9",
+      "sig": "XHgwMlx4MjBceDQwXHgzOVtceDAyXHgyMlx4NDJceDYyXHg4Mlx4YTJceGMyXHhlMl0uW1x4MDAtXHgwN11ceDM3Li4uW1x4OTQtXHg5N11ceGUwXHg4N1x4MGVceGE5XHhlMlx4OGZceDBmXHhhOVx4ZTRceDk3XHgxMFx4YTlceGU2XHg5Zlx4MTFceGE5",
+      "target": "cli",
+      "version": "1.5.24"
+    },
+    {
+      "arch": "arm64",
+      "desc": "hasValidAuth=true (arm64)",
+      "fix": "IwCAUgMgADk=",
+      "offset": 0,
+      "patched": "XHgyM1x4MDBceDgwXHg1Mlx4MDNceDIwXHgwMFx4MzlceGUzXHgxM1x4NDhceGE5XHgwM1x4MTBceDA2XHhhOQ==",
+      "platform": "linux",
+      "sha256": "45e92688302e5faa4048505b5b41d09f6fd8501df5249fbe4c45785cd98e42c9",
+      "sig": "XHgwM1x4MjBceDQwXHgzOVtceDAzXHgyM1x4NDNceDYzXHg4M1x4YTNceGMzXHhlM10uW1x4MDAtXHgwN11ceDM2XHhlM1x4MTNceDQ4XHhhOVx4MDNceDEwXHgwNlx4YTk=",
+      "target": "extension",
+      "version": "1.5.24"
+    },
+    {
+      "arch": "x64",
+      "desc": "eligibility screen off (x64)",
+      "fix": "SIXJkA==",
+      "offset": 9,
+      "patched": "XHg0OFx4ODVceGM5XHgwZlx4ODQuLi4uXHg0OFx4ODVceGM5XHg5MFx4MGZceDg1Li4uLlx4NDhceDg5XHhjOFx4OTBceGU4Li4uLlx4NDhceDg5XHg4NFx4MjRceGUwXHgwMFx4MDBceDAwXHg0OFx4ODlceDljXHgyNFx4ZThceDAwXHgwMFx4MDBceDQ4XHg4OVx4OGNceDI0XHhmMFx4MDBceDAwXHgwMA==",
+      "platform": "macos",
+      "sha256": "fc487a9dfa9d8536909b8b790dcb529bca68b4f2f73591f5d97218b554e0ebc0",
+      "sig": "XHg0OFx4ODVceGM5XHgwZlx4ODQuLi4uXHg4MFx4NzlceDA4XHgwMFx4MGZceDg1Li4uLlx4NDhceDg5XHhjOFx4OTBceGU4Li4uLlx4NDhceDg5XHg4NFx4MjRceGUwXHgwMFx4MDBceDAwXHg0OFx4ODlceDljXHgyNFx4ZThceDAwXHgwMFx4MDBceDQ4XHg4OVx4OGNceDI0XHhmMFx4MDBceDAwXHgwMA==",
+      "target": "cli",
+      "version": "1.5.24"
+    },
+    {
+      "arch": "x64",
+      "desc": "hasValidAuth=true",
+      "fix": "xkAIAZCQ",
+      "offset": 0,
+      "patched": "XHhjNlx4NDBceDA4XHgwMVx4OTBceDkwXHg0OFx4OGJceDU0XHgyNFx4NzhceDQ4XHg4OVx4NTBceDYwXHg0OFx4OGJceDk0XHgyNFx4ODBceDAwXHgwMFx4MDBceDQ4XHg4OVx4NTBceDY4",
+      "platform": "macos",
+      "sha256": "fc487a9dfa9d8536909b8b790dcb529bca68b4f2f73591f5d97218b554e0ebc0",
+      "sig": "XHg4MFx4NzhceDA4XHgwMFx4NzQuXHg0OFx4OGJceDU0XHgyNFx4NzhceDQ4XHg4OVx4NTBceDYwXHg0OFx4OGJceDk0XHgyNFx4ODBceDAwXHgwMFx4MDBceDQ4XHg4OVx4NTBceDY4",
+      "target": "extension",
+      "version": "1.5.24"
+    },
+    {
+      "accept": "cli_arm64_context",
+      "arch": "arm64",
+      "desc": "eligibility screen off (arm64)",
+      "fix": "IgCAUg==",
+      "offset": 0,
+      "patched": "XHgyMlx4MDBceDgwXHg1MltceDAyXHgyMlx4NDJceDYyXHg4Mlx4YTJceGMyXHhlMl0uW1x4MDAtXHgwN11ceDM3Li4uW1x4OTQtXHg5N11ceGUwXHg4N1x4MGVceGE5XHhlMlx4OGZceDBmXHhhOVx4ZTRceDk3XHgxMFx4YTlceGU2XHg5Zlx4MTFceGE5",
+      "platform": "macos",
+      "sha256": "2a55687111c4328a8bcc21357c89f830f4af594a7e69925024f2b0fe7538c0f9",
+      "sig": "XHgwMlx4MjBceDQwXHgzOVtceDAyXHgyMlx4NDJceDYyXHg4Mlx4YTJceGMyXHhlMl0uW1x4MDAtXHgwN11ceDM3Li4uW1x4OTQtXHg5N11ceGUwXHg4N1x4MGVceGE5XHhlMlx4OGZceDBmXHhhOVx4ZTRceDk3XHgxMFx4YTlceGU2XHg5Zlx4MTFceGE5",
+      "target": "cli",
+      "version": "1.5.24"
+    },
+    {
+      "arch": "arm64",
+      "desc": "hasValidAuth=true (arm64)",
+      "fix": "IwCAUgMgADk=",
+      "offset": 0,
+      "patched": "XHgyM1x4MDBceDgwXHg1Mlx4MDNceDIwXHgwMFx4MzlceGUzXHgxM1x4NDhceGE5XHgwM1x4MTBceDA2XHhhOQ==",
+      "platform": "macos",
+      "sha256": "2a55687111c4328a8bcc21357c89f830f4af594a7e69925024f2b0fe7538c0f9",
+      "sig": "XHgwM1x4MjBceDQwXHgzOVtceDAzXHgyM1x4NDNceDYzXHg4M1x4YTNceGMzXHhlM10uW1x4MDAtXHgwN11ceDM2XHhlM1x4MTNceDQ4XHhhOVx4MDNceDEwXHgwNlx4YTk=",
+      "target": "extension",
+      "version": "1.5.24"
+    },
+    {
+      "arch": "x64",
+      "desc": "eligibility screen off (x64)",
+      "fix": "SIXJkA==",
+      "offset": 9,
+      "patched": "XHg0OFx4ODVceGM5XHgwZlx4ODQuLi4uXHg0OFx4ODVceGM5XHg5MFx4MGZceDg1Li4uLlx4NDhceDg5XHhjOFx4OTBceGU4Li4uLlx4NDhceDg5XHg4NFx4MjRceGUwXHgwMFx4MDBceDAwXHg0OFx4ODlceDljXHgyNFx4ZThceDAwXHgwMFx4MDBceDQ4XHg4OVx4OGNceDI0XHhmMFx4MDBceDAwXHgwMA==",
+      "platform": "windows",
+      "sha256": "1f9bb9c4f41f20af8dd1f9abedbc9d05c11c52c0cdcd84f8eba17f444a2dc826",
+      "sig": "XHg0OFx4ODVceGM5XHgwZlx4ODQuLi4uXHg4MFx4NzlceDA4XHgwMFx4MGZceDg1Li4uLlx4NDhceDg5XHhjOFx4OTBceGU4Li4uLlx4NDhceDg5XHg4NFx4MjRceGUwXHgwMFx4MDBceDAwXHg0OFx4ODlceDljXHgyNFx4ZThceDAwXHgwMFx4MDBceDQ4XHg4OVx4OGNceDI0XHhmMFx4MDBceDAwXHgwMA==",
+      "target": "cli",
+      "version": "1.5.24"
+    },
+    {
+      "arch": "x64",
+      "desc": "hasValidAuth=true",
+      "fix": "xkAIAZCQ",
+      "offset": 0,
+      "patched": "XHhjNlx4NDBceDA4XHgwMVx4OTBceDkwXHg0OFx4OGJceDU0XHgyNFx4NzhceDQ4XHg4OVx4NTBceDYwXHg0OFx4OGJceDk0XHgyNFx4ODBceDAwXHgwMFx4MDBceDQ4XHg4OVx4NTBceDY4",
+      "platform": "windows",
+      "sha256": "1f9bb9c4f41f20af8dd1f9abedbc9d05c11c52c0cdcd84f8eba17f444a2dc826",
+      "sig": "XHg4MFx4NzhceDA4XHgwMFx4NzQuXHg0OFx4OGJceDU0XHgyNFx4NzhceDQ4XHg4OVx4NTBceDYwXHg0OFx4OGJceDk0XHgyNFx4ODBceDAwXHgwMFx4MDBceDQ4XHg4OVx4NTBceDY4",
+      "target": "extension",
+      "version": "1.5.24"
+    },
+    {
+      "accept": "cli_arm64_context",
+      "arch": "arm64",
+      "desc": "eligibility screen off (arm64)",
+      "fix": "IgCAUg==",
+      "offset": 0,
+      "patched": "XHgyMlx4MDBceDgwXHg1MltceDAyXHgyMlx4NDJceDYyXHg4Mlx4YTJceGMyXHhlMl0uW1x4MDAtXHgwN11ceDM3Li4uW1x4OTQtXHg5N11ceGUwXHg4N1x4MGVceGE5XHhlMlx4OGZceDBmXHhhOVx4ZTRceDk3XHgxMFx4YTlceGU2XHg5Zlx4MTFceGE5",
+      "platform": "windows",
+      "sha256": "c445c50ebc433fca767955750b67a173356f013614cd9d85aedd4d299b4a4516",
+      "sig": "XHgwMlx4MjBceDQwXHgzOVtceDAyXHgyMlx4NDJceDYyXHg4Mlx4YTJceGMyXHhlMl0uW1x4MDAtXHgwN11ceDM3Li4uW1x4OTQtXHg5N11ceGUwXHg4N1x4MGVceGE5XHhlMlx4OGZceDBmXHhhOVx4ZTRceDk3XHgxMFx4YTlceGU2XHg5Zlx4MTFceGE5",
+      "target": "cli",
+      "version": "1.5.24"
+    },
+    {
+      "arch": "arm64",
+      "desc": "hasValidAuth=true (arm64)",
+      "fix": "IwCAUgMgADk=",
+      "offset": 0,
+      "patched": "XHgyM1x4MDBceDgwXHg1Mlx4MDNceDIwXHgwMFx4MzlceGUzXHgxM1x4NDhceGE5XHgwM1x4MTBceDA2XHhhOQ==",
+      "platform": "windows",
+      "sha256": "c445c50ebc433fca767955750b67a173356f013614cd9d85aedd4d299b4a4516",
+      "sig": "XHgwM1x4MjBceDQwXHgzOVtceDAzXHgyM1x4NDNceDYzXHg4M1x4YTNceGMzXHhlM10uW1x4MDAtXHgwN11ceDM2XHhlM1x4MTNceDQ4XHhhOVx4MDNceDEwXHgwNlx4YTk=",
+      "target": "extension",
+      "version": "1.5.24"
+    }
+  ],
+  "generated": "2026-12-05T02:24:25Z",
+  "schema": 1,
+  "signature": "IS8dVldNlOAJziAdCuFxDPGaOgeCUumGV4RwUda67m2hVZ9jp1PYspMzyDQZu2OVxBmxQrU+/eKcZP6vAiBX2srg5D40pf7F9dCmaAcypoJRtEd5mOYJIf1U9bm8bDj7L5YNWVF0SpHWs/8x4HzDNUvZYolDQIO+/pZ9s1meO1x4o88Kr9HapvfdV26yubwdHWhwmqBm8urSRjjbqhCjXCZTOVBhUZaU+9u9ytOkVEz6iySPs5pY8VCKt6yLqhCFB+YnxHXQMCfWakb7NzegzE+t+Kjlfde7S7QD4YC9Xlx9yuPGs7bM2QytFhpjfxwBZqGKeifqiREJtz1AZk32X2RDaOQeGh4eRhyPaHcVAJr3SHA513ZX0TZyPqvVwDF9pkLVQ4ihTAuMO65lzon8DqejNMF4n3tCU30lMpU6KJ4Ryh3LvGARdzX3vSClND/yqd1GEfvrl9Mburu3UshsbV6PATBGdGmKOKIvTjVjMXyeyIuMfkLV8Ob2qzz1BXLo",
+  "versions": {
+    "app": "2.38.0-4725664708952064",
+    "cli": "1.5.24"
+  }
+}

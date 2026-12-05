@@ -10,6 +10,9 @@
 *.bak.*
 _t_*
 _orig_test*
+*.pem
+*.key
+signing-key*
 
 # python
 __pycache__/

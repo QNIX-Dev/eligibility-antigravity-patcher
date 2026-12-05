@@ -1,6 +1,6 @@
 <h1 align="center">🚀 agy-manager</h1>
 <p align="center">
-  <b>A lightweight, powerful environment manager for Antigravity developer tools (location restriction bypass on Windows, Linux & macOS — x64 and arm64; multi-account profiles on Windows and macOS; live quota monitoring on Windows)</b>
+  <b>A lightweight, powerful environment manager for Antigravity developer tools (location restriction bypass on Windows, Linux & macOS — x64 and arm64; account profiles on Windows and macOS, IDE profiles on Linux; live quota monitoring on Windows)</b>
 </p>
 
 <p align="center">
@@ -42,6 +42,7 @@
 - 🛡️ **Safe & Reversible:** The patcher requires exactly one original or patched signature inside PE/ELF/Mach-O executable sections, verifies the backup and every write, and rolls back automatically on failure. Original files are kept as `*.agybak`; on macOS, the `.app` signature state is also saved in a sibling `*.app.agysignbak` directory.
 - ⚙️ **Smart Autodetect:** Dynamically scans registry keys, system PATH, environment variables, Scoop paths, standard Linux installation prefixes (such as `/opt`, `~/.local/share`, etc.), and macOS `.app` bundles (`/Applications`, `~/Applications`) to automatically locate installations.
 - 🧬 **Version- & Arch-Robust Patching:** Locates instruction signatures using regex patterns rather than brittle static file offsets, and carries per-architecture signatures (x86-64 and aarch64) so the same patch works on Intel and ARM builds alike.
+- 🔐 **Signed Signature Updates:** The `signatures` command downloads an RSA-3072/SHA-256 signed manifest with signatures for new builds, verifies it, and stores it in a local cache. Verified signatures take priority over built-ins, and any error automatically falls back to the built-in set.
 
 ---
 
@@ -56,7 +57,27 @@ cd eligibility-antigravity-patcher
 
 ### 2. Choose execution mode
 
-#### Option A: Interactive TUI (Recommended)
+#### Option A: Standalone runtime (Windows / Linux)
+
+Every GitHub Release publishes verified, dependency-free runtimes. On Linux (x64 and arm64):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/QNIX-Dev/eligibility-antigravity-patcher/main/scripts/install.sh | sh
+agy-manager status
+```
+
+On Windows PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/QNIX-Dev/eligibility-antigravity-patcher/main/scripts/install.ps1 | iex
+agy-manager status
+```
+
+The installers download the latest release asset and verify it against `SHA256SUMS`. Linux installs to `~/.local/bin` by default (override with `AGY_MANAGER_INSTALL_DIR`); Windows installs to `%LOCALAPPDATA%\agy-manager\bin` and adds it to the user `PATH`.
+
+---
+
+#### Option B: Interactive TUI (Recommended)
 
 Launches the complete terminal dashboard with live patch status reports and quota monitoring for managing both patches and profiles:
 
@@ -73,7 +94,7 @@ Launches the complete terminal dashboard with live patch status reports and quot
 
 ---
 
-#### Option B: Scriptable CLI (No Dependencies)
+#### Option C: Scriptable CLI (No Dependencies)
 
 Runs purely on the Python Standard Library (no installation required). Ideal for automation or direct execution from standard terminals.
 
@@ -83,7 +104,9 @@ Runs purely on the Python Standard Library (no installation required). Ideal for
 | `python manager.py patch` | Patch all detected applications. |
 | `python manager.py restore` | Revert all changes and restore original files. |
 | `python manager.py patch <cli\|manager\|ide\|extension>` | Patch only the specified applications. |
-| `python manager.py accounts <scope> <action> [options]` | Manage account profiles (Windows & macOS) and inspect quotas (details below). |
+| `python manager.py signatures update` | Download and verify the signed signature manifest (optional; built-ins are used on failure). |
+| `python manager.py signatures status` | Show the active signature source, versions, and downloaded gate count. |
+| `python manager.py accounts <scope> <action> [options]` | Manage account profiles (Windows, macOS, and IDE profiles on Linux) and inspect quotas (details below). |
 
 > [!TIP]
 > If your application is installed in a custom directory, you can override automatic detection by passing the path manually:
@@ -107,6 +130,58 @@ Runs purely on the Python Standard Library (no installation required). Ideal for
 >
 > The exception weakens library loading checks for this executable only, rather than globally. Successful `codesign --verify` confirms the signature but does not guarantee that the app launches. Test patching, launching, and subsequent restoration on a separate `.app` copy; full launch validation requires macOS.
 
+#### Typical Workflow
+
+1. Close Antigravity, the CLI, and the IDE before modifying files.
+2. Refresh the signed manifest, especially after updating the applications:
+   ```bash
+   python manager.py signatures update
+   ```
+3. Check which applications were found and their current state:
+   ```bash
+   python manager.py status
+   ```
+4. Patch all detected applications or only the selected ones:
+   ```bash
+   python manager.py patch
+   # or: python manager.py patch cli manager extension
+   ```
+5. Launch the application and verify sign-in.
+6. To restore the originals:
+   ```bash
+   python manager.py restore
+   ```
+
+If an application reports `unknown`, is not found, or its signature does not match, nothing is written. Update the application to the latest version, run `signatures update`, and check again.
+
+#### Signature Updates
+
+The patcher can receive new signatures without updating the script itself. `signatures.json` is signed with RSA-3072/SHA-256; before use, the signature, schema, targets, architectures, and every regular-expression gate are validated.
+
+```bash
+python manager.py signatures status          # built-in or downloaded signatures
+python manager.py signatures update          # download and verify the manifest from GitHub
+python manager.py signatures update ./signatures.json   # import a local signed manifest
+python manager.py signatures verify ./signatures.json   # verify signature and schema only
+python manager.py signatures clear           # remove the cache and return to built-ins
+```
+
+The downloaded manifest is cached at `~/.config/eligibility-antigravity-patcher/signatures.json` (Windows: `%APPDATA%`, macOS: `~/Library/Application Support`). Verified signatures are layered over the built-ins: the patcher tries the downloaded gate first and falls back to the built-in gate when it does not match. A bad signature, malformed JSON, unknown schema, or ambiguous match never writes to a binary — the safe built-in path is used. To refresh before patching, use:
+
+```bash
+python manager.py --update-signatures patch
+```
+
+The manifest source can be overridden for local testing or a corporate mirror:
+
+```bash
+AGY_MANAGER_SIGNATURES=/path/to/signatures.json python manager.py status   # local cache
+AGY_MANAGER_SIGNATURES=off python manager.py patch                        # built-in signatures only
+AGY_MANAGER_SIGNATURES_URL=https://example.com/signatures.json python manager.py signatures update
+```
+
+The interactive menu exposes the same action as **Update signatures**. Automatic manifest generation from official builds and signing are implemented by `tools/signatures.py` and `tools/refresh_signatures.py`; the ready workflow lives in `.github/workflows/signatures.yml`. The private signing key is never stored in the repository — CI receives it through the `SIGNATURE_SIGNING_KEY` secret.
+
 ---
 
 ## <a id="bypass"></a>🔓 Location Restriction Bypass
@@ -126,15 +201,15 @@ The patcher neutralizes local eligibility checks and directs each client into it
 | **`extension`** | **Antigravity Extension** (Extension) | Binary-patches the extension's Go backend `agy` (`--hub`) to neutralize the `hasValidAuth` gate and select the success path. | `.gemini/bin/agy` / `.gemini/bin/agy.exe` |
 
 > [!NOTE]
-> **Platform Support:** The `cli`, `manager`, `ide`, and `extension` patches support Windows, Linux, and macOS. The `cli` patch carries separate x64 and arm64 machine-code signatures and automatically selects the one matching the executable architecture. The `manager` patch follows the same model: its x64 signature covers Windows (including Windows-on-ARM, where the x64 backend runs under emulation), Linux x64, and Intel macOS, while its dedicated arm64 signature covers Linux arm64 and Apple Silicon macOS. The `ide` patch modifies JavaScript and therefore uses one architecture-independent signature across all platforms. The `extension` patch uses the verified x64 backend signature (ARM64 is deliberately excluded pending signature verification in real-world builds).
+> **Platform Support:** The `cli`, `manager`, `ide`, and `extension` patches support Windows, Linux, and macOS. The `cli` patch carries separate x64 and arm64 machine-code signatures and automatically selects the one matching the executable architecture. The `manager` patch follows the same model: its x64 signature covers Windows (including Windows-on-ARM, where the x64 backend runs under emulation), Linux x64, and Intel macOS, while its dedicated arm64 signature covers Linux arm64 and Apple Silicon macOS. The `ide` patch modifies JavaScript and therefore uses one architecture-independent signature across all platforms. The `extension` patch reuses the same verified x64 and arm64 backend signatures as `manager`.
 >
-> On Linux, autodetection scans standard installation prefixes (such as `/opt`, `/usr/share`, `/usr/lib`, `~/.local/share`, `~/.local/bin`, and the launcher directories of `antigravity` and `antigravity-ide` in `PATH`). On macOS, it scans `.app` bundles under `/Applications` and `~/Applications` (the binaries live inside `Contents/Resources/`); after patching, signatures are refreshed from the inside out and the shared bundle is signed only after all selected targets. For `extension`, autodetection scans `~/.gemini/bin/`, ignoring `PATH`. For non-standard locations, specify the executable paths manually via command line options (e.g., `--path-cli` or `--path-extension`). Ensure the applications are closed before patching to prevent file locking issues. Account management and quota tracking (`accounts`) support Windows login snapshots; macOS supports isolated desktop profiles.
+> On Linux, autodetection scans standard installation prefixes (`/opt`, `/usr/share`, `/usr/lib`, `~/.local/share`, `~/.local/bin`), XDG directories (`XDG_DATA_HOME`, `XDG_DATA_DIRS`), Flatpak/Snap locations, `~/.local/opt`, and the launcher directories of `antigravity` and `antigravity-ide` in `PATH`; for `extension`, it also scans `~/.gemini/bin/`. Set `ANTIGRAVITY_HOME` or `AGY_HOME` to add a custom installation root, or specify an exact executable using `--path-cli`, `--path-manager`, `--path-ide`, or `--path-extension`. On macOS, it scans `.app` bundles under `/Applications` and `~/Applications` (the binaries live inside `Contents/Resources/`); after patching, signatures are refreshed from the inside out and the shared bundle is signed only after all selected targets. Ensure the applications are closed before patching. IDE account profiles also work on Linux: the active IDE state is read from its XDG configuration database and saved profiles are stored atomically with owner-only permissions under `$XDG_STATE_HOME/agy-manager` (default: `~/.local/state/agy-manager`). CLI + Manager account switching still depends on Windows Credential Manager, and Windows account management/quota tracking uses Credential Manager.
 
 ---
 
 ## <a id="accounts"></a>👥 Account Profiles & Quota Monitoring
 
-Enables seamless multi-account workflows without browser-based re-authentication: on Windows via fast offline session switching and quota monitoring; on macOS via isolated desktop application profiles.
+Enables seamless multi-account workflows without browser-based re-authentication: on Windows via fast offline session switching and quota monitoring; on macOS via isolated desktop application profiles; on Linux via saved and switchable IDE profiles.
 
 ### macOS: Independent Desktop Profiles
 
@@ -202,7 +277,7 @@ The interactive TUI runs via `python manager.py` (or `python manager.py menu`) i
 
 At startup, the CLI reads the `hasValidAuth` field (the byte at offset `+8`) of the AuthResult returned by the server. The result selects either the `eligible` path or the local "Eligibility Check" screen.
 
-1. **x64 builds:** The patcher scans for the unique gate signature in `handleAuthResult`: `test rcx,rcx` → `je` (eligible) → `cmp byte ptr [rcx+8],0` → `jne` (eligible) → `mov rax,rcx` → `nop` → `call IneligibilityFromResult` → spills of `rax`, `rbx`, and `rcx` to `[rsp+0xe0]`, `[rsp+0xe8]`, and `[rsp+0xf0]`. The signature is verified against CLI 1.4.0 for Windows, Linux (glibc and musl), and macOS and constrains those exact instructions; previous x64 layouts are not retained. The similar `rax` check inside `IneligibilityFromResult` only controls the error text and is left untouched.
+1. **x64 builds:** The patcher scans for the unique gate signature in `handleAuthResult`: `test rcx,rcx` → `je` (eligible) → `cmp byte ptr [rcx+8],0` → `jne` (eligible) → `mov rax,rcx` → `nop` → `call IneligibilityFromResult` → spills of `rax`, `rbx`, and `rcx` to `[rsp+0xe0]`, `[rsp+0xe8]`, and `[rsp+0xf0]`. The instruction layout is verified against CLI 1.5.24 for Linux x64 and CLI 1.4.0 for Windows, Linux (glibc and musl), and macOS; only the call displacement varies, and previous x64 layouts are not retained. The similar `rax` check inside `IneligibilityFromResult` only controls the error text and is left untouched.
 2. Without the patch, a zero `hasValidAuth` execution falls through and prints the error. The patch rewrites `cmp byte ptr [rcx+8],0` to `test rcx,rcx` (+`NOP`): since `rcx` is non-null here, the `jne` jump always selects the “eligible” branch.
 3. The local gate consequently selects the `eligible` path during both initial login and subsequent CLI runs; the server response and global product configuration remain unchanged.
 4. **arm64 builds** (Windows, Linux, and macOS) contain the outer check: `cbnz x1,error` → `cbz x0,eligible` → `ldrb w2,[x0,#8]` → `tbnz w2,#0,eligible` → `bl failure_builder` → `stp x0,x1,[sp,#0xe8]` → `stp x2,x3,[sp,#0xf8]` → `stp x4,x5,[sp,#0x108]` → `stp x6,x7,[sp,#0x118]`. The signature is verified against CLI 1.4.0 for Windows, Linux (glibc and musl), and macOS ARM64: the gate bytes match apart from the Windows call displacement. The patch replaces the flag load with `mov w2,#1`, so the existing `tbnz` always selects the eligible branch. The `MultiGate` class automatically selects the x64 or arm64 signature; previous ARM64 layouts are not retained.
@@ -213,8 +288,8 @@ At startup, the CLI reads the `hasValidAuth` field (the byte at offset `+8`) of 
 
 The Electron Manager communicates with a local Go backend `language_server.exe` via connect-rpc. The `hasValidAuth` verdict (the byte at offset `+8` of the AuthResult) is decided in a single root location — the `authclient.(*PersonalAuthValidator).Validate` function.
 
-1. **x64 builds:** The patcher finds the validator's unique gate signature: `cmp byte ptr [rax+8],0` → `je` (skips the success path) → `mov rdx,[rsp+0x70]` → `mov [rax+0x60],rdx`. The context instructions are fixed; only the branch displacement may vary.
-   The same instruction sequence is verified in the Windows x64 agy 1.3.0 hub backend and reused by the `extension` target without maintaining duplicate signatures.
+1. **x64 builds:** The patcher finds the validator's unique gate signature: `cmp byte ptr [rax+8],0` → `je` (skips the success path) → `mov rdx,[rsp+0x78]` → `mov [rax+0x60],rdx` → `mov rdx,[rsp+0x80]` → `mov [rax+0x68],rdx`. The context instructions are fixed; only the branch displacement may vary. The signature is verified against Manager 2.38.0 for Linux x64.
+   The same instruction sequence is verified in the x64 agy 1.5.24 hub backend and reused by the `extension` target without maintaining duplicate signatures.
 2. The check and jump are overwritten with `mov byte ptr [rax+8],1` + `NOP`: the flag is forced to `true` and the conditional jump is removed, so execution continues along the success path.
 3. This validator's result is returned by `GetAuthStatus` and used by the login routine, so both locations receive the same forced-success verdict during initial login and subsequent restarts.
 4. **arm64 builds** (Linux arm64 and Apple Silicon macOS) contain the same gate in AArch64 code: `ldrb w3,[x0,#8]` → `tbz w3,#0,skip` → `ldp x3,x4,[sp,#0x80]` → `stp x3,x4,[x0,#0x60]`. The patch rewrites `ldrb;tbz` into `mov w3,#1 ; strb w3,[x0,#8]`, forcing the flag to `true`, removing the conditional jump, and continuing along the success path. The signature fixes the current context instructions and allows only the branch displacement to vary. The `MultiGate` class automatically selects the x64 or arm64 signature.
@@ -226,10 +301,10 @@ The Electron Manager communicates with a local Go backend `language_server.exe` 
 
 The Google Antigravity extension runs the downloaded `agy` binary with `--hub` and serves its UI from a local HTTP server. The web UI invokes the `Login` and `GetAuthStatus` connect-rpc endpoints, verifies `authResult.hasValidAuth`, and displays an eligibility failure screen if the account is marked ineligible.
 
-1. **x64 builds:** The patcher locates the verified validator gate in `authclient.(*PersonalAuthValidator).Validate`: `cmp byte ptr [rax+8],0` → `je` → `mov rdx,[rsp+0x70]` → `mov [rax+0x60],rdx`. Surrounding context instructions remain untouched.
+1. **x64 builds:** The patcher locates the verified validator gate in `authclient.(*PersonalAuthValidator).Validate`: `cmp byte ptr [rax+8],0` → `je` → `mov rdx,[rsp+0x78]` → `mov [rax+0x60],rdx` → `mov rdx,[rsp+0x80]` → `mov [rax+0x68],rdx`. Surrounding context instructions remain untouched.
 2. The comparison and jump are overwritten with `mov byte ptr [rax+8],1` + `NOP` + `NOP`: the validity flag is forced to `true` and execution proceeds down the success path.
 3. As a result, both `Login` and `GetAuthStatus` deliver a forced-success verdict directly to the hub UI, independent of the standard CLI's terminal gate.
-4. **Architecture support:** The target is architecture-aware and strictly matches x64 builds. ARM64 extension support is deliberately excluded until verified against real-world builds.
+4. **Architecture support:** The target is architecture-aware and uses the same x64 and arm64 signatures as Manager. The layout was verified on `agy` 1.5.24 for Linux x64/arm64, macOS x64/arm64, and Windows x64/arm64.
 </details>
 
 <details>
@@ -247,7 +322,7 @@ The Google Antigravity extension runs the downloaded `agy` binary with `--hub` a
 Profile switching is fully offline and does not call standard logout endpoints (which would revoke tokens on the server).
 
 1. **Storage Separation:** CLI + Manager + Extension tokens reside in Windows Credential Manager under `gemini:antigravity`. IDE tokens are read from the VS Code global SQLite DB `state.vscdb` (under `antigravityUnifiedStateSync.*` keys).
-2. **Secure Persistence:** On `save`, active credentials are read, encoded, and saved back to Windows Credential Manager under unique prefixed names: `agy-manager:account:cli-manager:<name>` or `agy-manager:account:ide:<name>`.
+2. **Secure Persistence:** On `save`, Windows stores encoded credentials in Credential Manager under unique prefixed names: `agy-manager:account:cli-manager:<name>` or `agy-manager:account:ide:<name>`. On Linux, IDE profiles are stored as owner-only (`0600`) JSON files under `$XDG_STATE_HOME/agy-manager` (default: `~/.local/state/agy-manager`); writes are atomic.
 3. **Blob Size Limit Bypass:** generic credentials in Credential Manager are limited to 2560 bytes, but the IDE's JSON state can exceed 8 KB. IDE profiles are automatically sharded into 2000-byte pieces and stored as indexed entries (`.../<index>`).
 4. **Syncing and Lock Prevention:** Before writing a new profile, the active session is automatically synced to preserve any rotated session keys.
 5. **Live Quotas:** The client request and response schema were verified in Windows x64 CLI 1.2.16/1.2.17 and Manager 2.19.1. The patcher queries Google's `v1internal:retrieveUserQuotaSummary` endpoint using only the standard library, refreshing an expired OAuth token in memory when needed. Saved IDE credits/status snapshots are not used as live quota data. This internal API can change; unsupported responses are reported without inventing quota values.
@@ -265,14 +340,26 @@ The patcher fully automates the signing pipeline and entitlement management requ
 4. **Backup & Rollback:** Original signing metadata and entitlements are saved in the sibling `*.app.agysignbak` directory. Running `restore` reinstates the original bundle signature once the last patched target is restored.
 </details>
 
+<details>
+<summary>🔐 <b>Signed Signature Manifest</b></summary>
+
+`signatures.json` contains records with `target` / `platform` / `arch` / `sig` / `patched` / `fix` / `offset`. The `sig` and `patched` fields are base64-encoded byte regex patterns, and `fix` is the replacement byte sequence. The signature covers canonical JSON without the `signature` field (sorted keys, compact separators) using RSA-3072 PKCS#1 v1.5 / SHA-256. The public key is embedded in `manager.py`.
+
+1. **Loading:** `signatures update` reads an HTTPS URL or a local file, verifies the size limit (4 MiB), JSON, signature, schema, targets, architectures, platforms, offset, and regex compilability. Only then does an atomic replace update the local cache.
+2. **Priority:** Each target builds a `MultiGate` from entries matching the current platform. `LayeredGate` tries the downloaded gate first and falls back to the built-in gate only on `SignatureNotFound`. `SignatureAmbiguous` never falls back: ambiguity always means a safe refusal without writing.
+3. **Generation:** `tools/signatures.py build` extracts gates from pristine binaries and can structurally discover new x64 Manager/CLI layouts. `tools/refresh_signatures.py` downloads official Antigravity builds, checks published SHA-512 values, runs patch/status/restore on temporary copies, merges entries, and signs the manifest.
+4. **CI:** `.github/workflows/signatures.yml` verifies the signature and test suite on every change, and on a schedule or manual run refreshes the manifest and commits it when the `SIGNATURE_SIGNING_KEY` secret is configured. The private key is never stored in the repository.
+</details>
+
 ---
 
 ## <a id="warnings"></a>⚠️ Caveats & Warnings
 
 - **Version Compatibility:** The patcher is only guaranteed to work on the **latest** versions of the applications. It relies on binary signatures tied to specific builds, so on older versions it may fail to locate the required instructions and simply do nothing — the status will show as `unknown` and no file is modified (a safe no-op). Update the app to the latest version if this happens.
+- **Signature Updates:** `python manager.py signatures update` fetches signatures for a new build without updating the script. Use only manifests with a valid signature; if the cache is corrupt or the network fails, the patcher automatically uses the built-in signatures.
 - **Updates Overwrite Patches:** Updating any of the applications will overwrite the modified binaries. Re-apply the changes by running `python manager.py patch` again.
 - **File Locks & Running Processes:** Make sure all target applications in the corresponding scope (CLI, Manager, IDE, or the editor with the extension) are completely closed before patching or switching profiles. Otherwise, the OS will block file writes, or the active process may overwrite the restored database credentials from its in-memory cache.
-- **Token Security:** Credentials and profiles are stored in Windows Credential Manager and the local SQLite database. Quota checks send access tokens only to Google's quota service and refresh tokens only to Google's OAuth service over HTTPS. Tokens and raw service responses are never printed, redirects are refused, and refreshed credentials are not written back to the saved or active login. No credentials are sent to third-party services.
+- **Token Security:** Credentials and profiles are stored in Windows Credential Manager and the local SQLite database; Linux IDE profiles use owner-only files under `$XDG_STATE_HOME/agy-manager`. Quota checks send access tokens only to Google's quota service and refresh tokens only to Google's OAuth service over HTTPS. Tokens and raw service responses are never printed, redirects are refused, and refreshed credentials are not written back to the saved or active login. No credentials are sent to third-party services.
 - **Terms of Service:** Modifying proprietary client-side binaries might violate the applications' Terms of Service (ToS). This project is intended solely for educational purposes—use it at your own risk.
 
 ---
