@@ -153,10 +153,10 @@ class GateStateTests(unittest.TestCase):
             multi.resolve(b"X64--ARM")
 
     def test_current_cli_x64_signature_and_patch(self):
-        # CLI 1.4.0 Windows x64 handleAuthResult, signature at 0x2c98449, SHA256
-        # f5466e6aaf9f1345cae476fecb9aebb9e82c2ca8dfd43136fa9747fcf075e062.
+        # CLI 1.5.24 Linux ELF x64 handleAuthResult, signature at 0xa73c589, SHA256
+        # 4ac9bb6eb4814e0e9ecaa24b0b053214274cf17913e0395b288ed787f7fb29b9.
         source = bytes.fromhex(
-            "4885c90f841e020000807908000f85140200004889c890e81bdbfcff"
+            "4885c90f841e020000807908000f85140200004889c890e83bb2fbff"
             "48898424e000000048899c24e800000048898c24f0000000")
         state, offset, gate = manager.CLI_GATE.resolve(source, arch="x64")
         self.assertEqual((state, offset, gate), ("unpatched", 9, manager.CLI_GATE_X64))
@@ -186,9 +186,11 @@ class GateStateTests(unittest.TestCase):
             manager.CLI_GATE.resolve(wrong_outer_register, arch="arm64")
 
     def test_current_manager_x64_signature_and_patch(self):
-        # Installed Windows PE x64 backup, file offset 0x29890ca, SHA256
-        # d569b7a0fb5c2e3eb6dc867be17e6cde1ad1fac94c7dcda2909d6612c7c31532.
-        source = bytes.fromhex("80780800743b488b54247048895060")
+        # Manager 2.38.0 Linux ELF x64, file offset 0x8beef74, SHA256
+        # d1bd1a7b41e6e55a0680a2a4fd967307510a014046456b8ed0d6fe30ffed1607.
+        source = bytes.fromhex(
+            "80780800743e488b54247848895060"
+            "488b94248000000048895068")
         state, offset, gate = manager.MANAGER_GATE.resolve(source, arch="x64")
         self.assertEqual((state, offset, gate), ("unpatched", 0, manager.MANAGER_GATE_X64))
         patched = gate.fix + source[len(gate.fix):]
@@ -264,17 +266,19 @@ class ExecutableRangeTests(unittest.TestCase):
 class ExtensionTests(unittest.TestCase):
     @staticmethod
     def hub_code():
-        # agy 1.3.0 Windows x64, PersonalAuthValidator.Validate at 0x289100a.
-        # Original SHA256: c1b0001989c4051a41f5104484de182db5014fa155053c8088baacf1663063bf.
-        return bytes.fromhex("80780800743b488b54247048895060")
+        # agy 1.5.24 x64 --hub, PersonalAuthValidator.Validate at 0x9edf934.
+        # Original SHA256: 4ac9bb6eb4814e0e9ecaa24b0b053214274cf17913e0395b288ed787f7fb29b9.
+        return bytes.fromhex(
+            "80780800743e488b54247848895060"
+            "488b94248000000048895068")
 
     @classmethod
     def binary(cls, shared=False):
         code = cls.hub_code()
         if shared:
-            # CLI 1.4.0 Windows x64 gate; the shared validator layout is unchanged.
+            # CLI 1.5.24 x64 gate; the shared validator layout is unchanged.
             code = bytes.fromhex(
-                "4885c90f841e020000807908000f85140200004889c890e81bdbfcff"
+                "4885c90f841e020000807908000f85140200004889c890e83bb2fbff"
                 "48898424e000000048899c24e800000048898c24f0000000") + b"\x90" * 7 + code
         image = bytearray(_minimal_pe(code=code))
         struct.pack_into("<I", image, 0x98 + 16, 0x80)
@@ -293,15 +297,21 @@ class ExtensionTests(unittest.TestCase):
                         self.assertEqual(manager.resolve("extension", None), path)
                     which.assert_not_called()
 
-    def test_extension_refuses_unverified_arm64_before_write(self):
+    def test_extension_arm64_signature_and_patch(self):
+        # agy 1.5.24 ARM64 --hub uses the same validator layout as Manager.
+        arm_code = bytes.fromhex("03204039a3010036e31348a9031006a9")
         with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
             path = os.path.join(tmp, "agy.exe")
-            original = _minimal_pe(code=self.hub_code(), machine=0xAA64)
+            original = _minimal_pe(code=arm_code, machine=0xAA64)
             _write(path, original)
-            self.assertEqual(manager.main(["patch", "extension", "--path-extension", path]), 1)
+            self.assertEqual(manager.main(["patch", "extension", "--path-extension", path]), 0)
+            with open(path, "rb") as f:
+                patched = f.read()
+            self.assertNotEqual(patched, original)
+            self.assertEqual(patched[0x200:0x208], manager.MANAGER_GATE_ARM64.fix)
+            self.assertEqual(manager.main(["restore", "extension", "--path-extension", path]), 0)
             with open(path, "rb") as f:
                 self.assertEqual(f.read(), original)
-            self.assertFalse(os.path.exists(path + manager.BAK))
 
     def test_shared_cli_extension_backup_stays_pristine_in_both_orders(self):
         for order in (("cli", "extension"), ("extension", "cli")):
@@ -409,6 +419,124 @@ class ExtensionTests(unittest.TestCase):
             self.assertEqual(manager.run("restore", ["extension"], overrides), 0)
             with open(path, "rb") as f:
                 self.assertEqual(f.read(), updated)
+
+class SignatureManifestTests(unittest.TestCase):
+    # Test-only RSA-2048 key.  The corresponding signature is below; this key
+    # is intentionally unrelated to the production public key in manager.py.
+    N = int("b3a83325b85f3b0af2751da963df70ae895bcea0488ef6f261eeee6cf36cabae6734fc1fae6a3442175ac1bfd84e1010ca0f00a8968682e3d4554586d89204866f6d1b895e300827831a949d7fa4c02467202535942c907f5ae0fe1b0a805848ad5f4f353dce63df3e624b9f05f86ef460ad53def235abe867ec572571b78833368e6f2abecc97bb18ea367888af2a45b6d5eca3cc6ad7f47596273f19390408ecb08de83f4cbc3f7c8fe80c7392a5da9c351dff7b727d8961a2638f150121e029ce6e988f93651e29a79e044863dd81de22ba37649abdb4ac97820927156acdadd085b0df779836c633c8f3816bc018383e3fdb9e6c60edabf37feafeeeff4b", 16)
+    SIGNATURE = "Amx12elgzT65O6ro7/T4VFe5eW87/xrk7eGSnFaE4R+pdWF7O/s/fR5oxt6tJHnxr9KvkU44BYIqYB/cSN0ryeCGwYfdRV/D5nfwV4iT5xcy1mzIirQ1bQRTicNB2unZwcdxupGijmUsEskJcvPPvW1XLbyf3bxmCcRqWTniiFRRtdHGSrsHBtPjX8QAW90TyVeRAhffwdpJ8UT5MZ7PEXxhI2nnoQeyP6TuNtrLWEqJ+3b/fT1AhlZxWCUc1HsJCK7dtNF6DZDhtDOI/oBdLyFrDXGWKbvz0Hcd7sUy28eU/ft07w1hL4EQj2enMqcas2v5HEtxYX9nV42OSiPB6Q=="
+
+    @classmethod
+    def manifest(cls):
+        return {
+            "schema": 1,
+            "generated": "2026-12-05T00:00:00Z",
+            "versions": {"cli": "test"},
+            "entries": [{
+                "target": "cli", "platform": "any", "arch": "x64",
+                "desc": "manifest fixture", "offset": 0,
+                "sig": base64.b64encode(b"ORIGINAL").decode(),
+                "patched": base64.b64encode(b"PATCHED!").decode(),
+                "fix": base64.b64encode(b"PATCHED!").decode(),
+            }],
+            "signature": cls.SIGNATURE,
+        }
+
+    def setUp(self):
+        manager.clear_signature_cache()
+
+    def tearDown(self):
+        manager.clear_signature_cache()
+
+    def test_signed_manifest_layers_downloaded_gate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest_path = os.path.join(tmp, "signatures.json")
+            with open(manifest_path, "w", encoding="utf-8") as f:
+                json.dump(self.manifest(), f)
+            path = os.path.join(tmp, "agy.exe")
+            original = _minimal_pe(code=b"ORIGINAL")
+            _write(path, original)
+            with (mock.patch.object(manager, "SIGNATURES_PUBLIC_KEY", (self.N, 65537)),
+                  mock.patch.dict(os.environ, {"AGY_MANAGER_SIGNATURES": manifest_path}),
+                  contextlib.redirect_stdout(io.StringIO())):
+                self.assertEqual(manager.signature_bundle()["state"], "signed")
+                status = lambda p: manager.gate_status(p, manager.CLI_GATE, target="cli")
+                self.assertEqual(status(path)[0], "unpatched")
+                self.assertTrue(manager.gate_patch(path, manager.CLI_GATE, "CLI", "agy.exe", target="cli"))
+                self.assertEqual(status(path)[0], "patched")
+                with open(path, "rb") as f:
+                    self.assertEqual(f.read()[0x200:0x208], b"PATCHED!")
+                self.assertTrue(manager.restore_file(path, status))
+                self.assertEqual(status(path)[0], "unpatched")
+                with open(path, "rb") as f:
+                    self.assertEqual(f.read(), original)
+
+    def test_manifest_rejects_tampering(self):
+        manifest = self.manifest()
+        manifest["entries"][0]["desc"] = "tampered"
+        with self.assertRaises(manager.SignatureManifestError):
+            manager.decode_signature_manifest(json.dumps(manifest).encode())
+        manifest = self.manifest()
+        manifest.pop("signature")
+        with self.assertRaises(manager.SignatureManifestError):
+            manager.decode_signature_manifest(json.dumps(manifest).encode())
+        with self.assertRaises(manager.SignatureManifestError):
+            manager.decode_signature_manifest(b"not json")
+
+    def test_manifest_schema_validation(self):
+        base = self.manifest()
+        mutations = (
+            lambda m: m.__setitem__("schema", 2),
+            lambda m: m.__setitem__("entries", []),
+            lambda m: m["entries"][0].__setitem__("target", "ide"),
+            lambda m: m["entries"][0].__setitem__("arch", "mips"),
+            lambda m: m["entries"][0].__setitem__("platform", "solaris"),
+            lambda m: m["entries"][0].__setitem__("accept", "unknown"),
+            lambda m: m["entries"][0].__setitem__("sha256", "xyz"),
+            lambda m: m["entries"][0].__setitem__("fix", base64.b64encode(b"x" * 65).decode()),
+            lambda m: m["entries"].append(dict(m["entries"][0])),
+        )
+        with mock.patch.object(manager, "_rsa_pkcs1v15_sha256_verify", return_value=True):
+            for mutate in mutations:
+                manifest = json.loads(json.dumps(base))
+                mutate(manifest)
+                with self.subTest(manifest=manifest):
+                    with self.assertRaises(manager.SignatureManifestError):
+                        manager.decode_signature_manifest(json.dumps(manifest).encode())
+
+    def test_install_rejects_invalid_manifest_without_overwriting_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            destination = os.path.join(tmp, "signatures.json")
+            _write(destination, b"keep")
+            manifest = self.manifest()
+            manifest["entries"][0]["desc"] = "tampered"
+            with mock.patch.object(manager, "SIGNATURES_PUBLIC_KEY", (self.N, 65537)):
+                with self.assertRaises(manager.SignatureManifestError):
+                    manager.install_signature_manifest(json.dumps(manifest).encode(), destination)
+            with open(destination, "rb") as f:
+                self.assertEqual(f.read(), b"keep")
+
+    def test_install_writes_valid_manifest_and_refreshes_cache(self):
+        raw = json.dumps(self.manifest()).encode()
+        with tempfile.TemporaryDirectory() as tmp:
+            destination = os.path.join(tmp, "signatures.json")
+            with (mock.patch.object(manager, "SIGNATURES_PUBLIC_KEY", (self.N, 65537)),
+                  mock.patch.dict(os.environ, {"AGY_MANAGER_SIGNATURES": destination})):
+                self.assertEqual(manager.signature_bundle()["state"], "built-in")
+                manifest = manager.install_signature_manifest(raw, destination)
+                self.assertEqual(manifest["generated"], "2026-12-05T00:00:00Z")
+                with open(destination, "rb") as f:
+                    self.assertEqual(f.read(), raw)
+                self.assertEqual(manager.signature_bundle()["state"], "signed")
+                self.assertEqual(len(manager.signature_bundle()["gates"]["cli"].gates), 1)
+
+    def test_layered_gate_falls_back_only_on_not_found(self):
+        primary = manager.Gate(b"PRIMARY", b"PRIMARYP", b"PRIMARYP", arch="x64")
+        fallback = manager.Gate(b"FALLBACK", b"FALLBACKP", b"FALLBACKP", arch="x64")
+        layered = manager.LayeredGate(primary, fallback)
+        self.assertEqual(layered.resolve(b"FALLBACK", arch="x64")[0], "unpatched")
+        with self.assertRaises(manager.SignatureAmbiguous):
+            layered.resolve(b"PRIMARYPRIMARY", arch="x64")
 
 class AccountTests(unittest.TestCase):
     @staticmethod
@@ -961,7 +1089,7 @@ class UsageTests(unittest.TestCase):
         output.get_size = lambda: Size(rows=24, columns=100)
         console = Console(file=io.StringIO(), width=100, height=24)
         choose, toggle, pause = questionary.select, questionary.checkbox, questionary.press_any_key_to_continue
-        actions, frames = iter((0, 1, 5)), []
+        actions, frames = iter((0, 1, 6)), []
         run = manager.run
         with tempfile.TemporaryDirectory() as tmp, create_pipe_input() as pipe:
             path = os.path.join(tmp, "fixture.exe")

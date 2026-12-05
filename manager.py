@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Patch Antigravity eligibility gates and manage Windows login profiles."""
 from __future__ import annotations
-import argparse, base64, contextlib, errno, filecmp, functools, glob, hashlib, json, mmap, os, plistlib, re, shutil, sqlite3, struct, subprocess, sys, tempfile, time
+import argparse, base64, binascii, contextlib, errno, filecmp, functools, glob, hashlib, hmac, json, mmap, os, plistlib, re, shutil, sqlite3, struct, subprocess, sys, tempfile, time
 import datetime, math, urllib.error, urllib.parse, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from xml.parsers.expat import ExpatError
@@ -26,6 +26,161 @@ def _patch_success(app, change, offset):
 
 def _bin(name):
     return name + (".exe" if os.name == "nt" else "")
+
+# Signed signature manifest
+# The manifest is an RSA-3072 PKCS#1 v1.5 / SHA-256 signed JSON document.  Its
+# payload contains regex gates for the same instruction sites as the built-in
+# signatures.  A verified manifest is cached locally and layered over the
+# built-ins; an invalid or unavailable manifest always falls back to the
+# signatures compiled into this file.
+SIGNATURES_SCHEMA = 1
+SIGNATURES_URL = "https://raw.githubusercontent.com/QNIX-Dev/eligibility-antigravity-patcher/main/signatures.json"
+SIGNATURES_PUBLIC_KEY = (
+    int("993d6793cc2162b7b2e5ab3e801d8ed187f4f4ceef6d5d25727d058ab0016c6041c40c5869cdeb62fd6dcf8714b9703c9010fc32a451ef5f986968d4a8e174a0e0dab2a9f47666d2db2390a3fa377cd52abfd52be47cdb770c76297e8f16886f837bf0bb006e9f1115f1681da2a21b82726ef088c230c43c6741569f990b5009c8ca24fa6fc386ac0a01324ff79c6f3cca4b553b8eedf9560c1e951113504cb9fa0584a0ced2071654a3ba3be846133e169d5a0620a4fa3fe0b6a49589389888ceee552660bd0c8379f83005152976e042b3d2bf62e129eb9ccbbd540866ddc02eb7844573601e57c3c440b588a2d9f58b40e6864d110504d16badb2c1f27401708d7f655178307fee3531b6fdd302cd131d1348320bb4fb678bccb4efc3acebb9e5b0372c86bcc139837758f5b6ad1727fa98c0eb3e7a986d627f802bfafaa24cf12fef9ab67c6e5f68033d08e8182ada820f0f610eca8fdf9f3faef34ae6ba04d045d947f06544749a7273bcf72583a13351d71c87bd6dc1c7300d77e0c3d5", 16),
+    65537)
+SIGNATURES_MAX_BYTES = 4 * 1024 * 1024
+SIGNATURE_TARGETS = ("cli", "manager", "extension")
+SIGNATURE_ACCEPT = {"cli_arm64_context"}
+_SIGNATURE_BUNDLE = None
+
+class SignatureManifestError(ValueError):
+    pass
+
+def signature_config_dir():
+    if os.name == "nt":
+        base = os.environ.get("APPDATA") or os.path.join(os.path.expanduser("~"), "AppData", "Roaming")
+    elif sys.platform == "darwin":
+        base = os.path.join(os.path.expanduser("~"), "Library", "Application Support")
+    else:
+        base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
+    return os.path.join(base, "eligibility-antigravity-patcher")
+
+def signature_cache_path():
+    return os.path.join(signature_config_dir(), "signatures.json")
+
+def signature_payload(manifest):
+    return {key: value for key, value in manifest.items() if key != "signature"}
+
+def _signature_payload_bytes(manifest):
+    return json.dumps(signature_payload(manifest), sort_keys=True,
+                      separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+
+def _rsa_pkcs1v15_sha256_verify(message, signature, public_key=None):
+    n, e = public_key or SIGNATURES_PUBLIC_KEY
+    size = (n.bit_length() + 7) // 8
+    if len(signature) != size:
+        return False
+    value = int.from_bytes(signature, "big")
+    if value >= n:
+        return False
+    encoded = pow(value, e, n).to_bytes(size, "big")
+    digest_info = (bytes.fromhex("3031300d060960864801650304020105000420") +
+                   hashlib.sha256(message).digest())
+    if size < len(digest_info) + 11:
+        return False
+    expected = b"\x00\x01" + b"\xff" * (size - len(digest_info) - 3) + b"\x00" + digest_info
+    return hmac.compare_digest(encoded, expected)
+
+def _manifest_b64(entry, name):
+    value = entry.get(name)
+    if not isinstance(value, str) or not value:
+        raise SignatureManifestError(f"entry field '{name}' must be a non-empty base64 string")
+    try:
+        raw = base64.b64decode(value, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise SignatureManifestError(f"entry field '{name}' is not valid base64") from exc
+    if name == "fix":
+        if not 1 <= len(raw) <= 64:
+            raise SignatureManifestError("entry 'fix' must contain 1..64 bytes")
+    elif not 1 <= len(raw) <= 1024:
+        raise SignatureManifestError(f"entry '{name}' must contain 1..1024 bytes")
+    return raw
+
+def _validate_signature_entry(entry):
+    if not isinstance(entry, dict):
+        raise SignatureManifestError("manifest entries must be objects")
+    target = entry.get("target")
+    if target not in SIGNATURE_TARGETS:
+        raise SignatureManifestError(f"unsupported signature target: {target!r}")
+    arch = entry.get("arch")
+    if arch not in ("x64", "arm64"):
+        raise SignatureManifestError(f"entry for {target} has unsupported arch: {arch!r}")
+    platform = entry.get("platform", "any")
+    if not isinstance(platform, str) or not platform or len(platform) > 32:
+        raise SignatureManifestError("entry 'platform' must be a short string")
+    if platform != "any" and platform.split("-", 1)[0] not in ("linux", "windows", "macos"):
+        raise SignatureManifestError(f"unsupported signature platform: {platform!r}")
+    desc = entry.get("desc", "")
+    if not isinstance(desc, str) or len(desc) > 120:
+        raise SignatureManifestError("entry 'desc' must be a string up to 120 characters")
+    offset = entry.get("offset", 0)
+    if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+        raise SignatureManifestError("entry 'offset' must be a non-negative integer")
+    sig = _manifest_b64(entry, "sig")
+    patched = _manifest_b64(entry, "patched")
+    fix = _manifest_b64(entry, "fix")
+    if offset + len(fix) > len(sig):
+        raise SignatureManifestError("entry 'fix' does not fit inside 'sig'")
+    try:
+        re.compile(sig, re.S)
+        re.compile(patched, re.S)
+    except re.error as exc:
+        raise SignatureManifestError(f"invalid gate regex: {exc}") from exc
+    accept = entry.get("accept")
+    if accept is not None and accept not in SIGNATURE_ACCEPT:
+        raise SignatureManifestError(f"unsupported gate context: {accept!r}")
+    sha256 = entry.get("sha256")
+    if sha256 is not None and (not isinstance(sha256, str) or
+                               len(sha256) != 64 or
+                               any(c not in "0123456789abcdef" for c in sha256.lower())):
+        raise SignatureManifestError("entry 'sha256' must be 64 hexadecimal characters")
+    version = entry.get("version")
+    if version is not None and (not isinstance(version, str) or len(version) > 40):
+        raise SignatureManifestError("entry 'version' must be a short string")
+
+def decode_signature_manifest(raw):
+    """Verify a signed manifest and validate its schema before it is trusted."""
+    if not isinstance(raw, (bytes, bytearray)):
+        raise SignatureManifestError("manifest must be bytes")
+    if len(raw) > SIGNATURES_MAX_BYTES:
+        raise SignatureManifestError("manifest is too large")
+    try:
+        manifest = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise SignatureManifestError(f"manifest is not valid JSON: {exc}") from exc
+    if not isinstance(manifest, dict):
+        raise SignatureManifestError("manifest root must be an object")
+    signature = manifest.get("signature")
+    if not isinstance(signature, str) or not signature:
+        raise SignatureManifestError("manifest has no signature")
+    try:
+        signature_bytes = base64.b64decode(signature, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise SignatureManifestError("manifest signature is not valid base64") from exc
+    if not _rsa_pkcs1v15_sha256_verify(_signature_payload_bytes(manifest), signature_bytes):
+        raise SignatureManifestError("manifest signature verification failed")
+    if manifest.get("schema") != SIGNATURES_SCHEMA:
+        raise SignatureManifestError("unsupported manifest schema")
+    generated = manifest.get("generated")
+    if not isinstance(generated, str) or not generated or len(generated) > 64:
+        raise SignatureManifestError("manifest 'generated' must be a short timestamp string")
+    entries = manifest.get("entries")
+    if not isinstance(entries, list) or not entries or len(entries) > 256:
+        raise SignatureManifestError("manifest must contain 1..256 entries")
+    seen = set()
+    for entry in entries:
+        _validate_signature_entry(entry)
+        key = (entry["target"], entry.get("platform", "any"), entry["arch"])
+        if key in seen:
+            raise SignatureManifestError(
+                f"duplicate manifest entry for {key[0]} / {key[1]} / {key[2]}")
+        seen.add(key)
+    versions = manifest.get("versions", {})
+    if not isinstance(versions, dict) or not all(
+            isinstance(key, str) and isinstance(value, str) and len(value) <= 40
+            for key, value in versions.items()):
+        raise SignatureManifestError("manifest 'versions' must map short strings to short strings")
+    return manifest
 
 def _mac_write_permission_hint(path, error):
     if (sys.platform == "darwin" and error.errno == errno.EPERM and
@@ -86,7 +241,7 @@ def _binary_backup_matches(path, bak):
         if arch != current_arch or os.path.getsize(path) != os.path.getsize(bak):
             return False
         with mapped(bak) as saved, mapped(path) as current:
-            for gate in (CLI_GATE, MANAGER_GATE):
+            for gate in active_binary_gates():
                 try:
                     state, off, g = gate.resolve(saved, ranges, arch)
                 except SignatureNotFound:
@@ -120,12 +275,12 @@ def make_backup(path, binary=False):
     bak = path + BAK
     if os.path.exists(bak):
         if _files_equal(path, bak):
-            if not binary or not any(gate_status(bak, gate)[0] == "patched" for gate in (CLI_GATE, MANAGER_GATE)):
+            if not binary or not any(gate_status(bak, gate)[0] == "patched" for gate in active_binary_gates()):
                 return bak
             raise OSError("backup already contains a binary patch; restore a pristine original before applying another target")
         if binary and _binary_backup_matches(path, bak):
             return bak
-    if binary and any(gate_status(path, gate)[0] == "patched" for gate in (CLI_GATE, MANAGER_GATE)):
+    if binary and any(gate_status(path, gate)[0] == "patched" for gate in active_binary_gates()):
         raise OSError("cannot verify a pristine backup for the existing binary patch; restore the original before applying another target")
     if os.path.exists(bak):
         info(f"backup is stale (app updated) — refreshing {os.path.basename(path)}{BAK}")
@@ -517,7 +672,21 @@ class MultiGate:
             return matches[0]
         raise SignatureNotFound("no architecture gate signature matched (unsupported version?)")
 
-def gate_status(path, gate):
+class LayeredGate:
+    """Prefer a verified downloaded gate, then fall back to the built-in gate."""
+    def __init__(self, primary, fallback, desc=""):
+        self.primary, self.fallback, self.desc = primary, fallback, desc
+    def resolve(self, data, ranges=None, arch=None):
+        try:
+            return self.primary.resolve(data, ranges, arch)
+        except SignatureNotFound:
+            if self.fallback is None:
+                raise
+            return self.fallback.resolve(data, ranges, arch)
+
+def gate_status(path, gate, target=None):
+    if target:
+        gate = active_gate(target, gate)
     try:
         ranges, arch = executable_info(path)
         with mapped(path) as d:
@@ -525,7 +694,9 @@ def gate_status(path, gate):
     except (LookupError, OSError, ValueError):
         return ("unknown", None)
 
-def gate_patch(path, gate, app, fname):
+def gate_patch(path, gate, app, fname, target=None):
+    if target:
+        gate = active_gate(target, gate)
     if sys.platform == "darwin":
         path = os.path.realpath(path)
     if is_locked(path, app):
@@ -608,7 +779,7 @@ def _gate_write(path, gate, off, g, before, app):
     return True
 
 # CLI eligibility screen
-# CLI 1.4.0 x64 handleAuthResult: test rcx,rcx ; je ; cmp byte[rcx+8],0 ; jne eligible ;
+# CLI 1.5.24 x64 handleAuthResult: test rcx,rcx ; je ; cmp byte[rcx+8],0 ; jne eligible ;
 # mov rax,rcx ; nop ; call IneligibilityFromResult ; spill rax/rbx/rcx at +0xe0/+0xe8/+0xf0.
 # Repeating test rcx,rcx keeps ZF=0, so jne selects eligible without changing the formatter.
 CLI_GATE_X64 = Gate(
@@ -660,11 +831,14 @@ def cli_default_paths():
     return _dedup_newest(cands)
 
 # Manager auth result
-# Manager 2.19.1 Windows x64: force hasValidAuth and fall through to token attachment.
-# cmp byte[rax+8],0 ; je ; mov rdx,[rsp+0x70] ; mov [rax+0x60],rdx
+# Manager 2.38.0 x64 (Linux ELF): force hasValidAuth and fall through to token attachment.
+# cmp byte[rax+8],0 ; je ; mov rdx,[rsp+0x78] ; mov [rax+0x60],rdx ;
+# mov rdx,[rsp+0x80] ; mov [rax+0x68],rdx
 # Replacing cmp/je with mov byte[rax+8],1 ; nop*2 selects the success path.
-MANAGER_GATE_X64 = Gate(rb"\x80\x78\x08\x00\x74.\x48\x8b\x54\x24\x70\x48\x89\x50\x60",
-                        rb"\xc6\x40\x08\x01\x90\x90\x48\x8b\x54\x24\x70\x48\x89\x50\x60",
+MANAGER_GATE_X64 = Gate(rb"\x80\x78\x08\x00\x74.\x48\x8b\x54\x24\x78\x48\x89\x50\x60"
+                        rb"\x48\x8b\x94\x24\x80\x00\x00\x00\x48\x89\x50\x68",
+                        rb"\xc6\x40\x08\x01\x90\x90\x48\x8b\x54\x24\x78\x48\x89\x50\x60"
+                        rb"\x48\x8b\x94\x24\x80\x00\x00\x00\x48\x89\x50\x68",
                         b"\xc6\x40\x08\x01\x90\x90", desc="hasValidAuth=true", arch="x64")
 
 # Manager 2.19.1 Linux arm64: verified against the archive's language_server.
@@ -681,10 +855,97 @@ MANAGER_GATE_ARM64 = Gate(rb"\x03\x20\x40\x39[\x03\x23\x43\x63\x83\xa3\xc3\xe3].
 
 MANAGER_GATE = MultiGate(MANAGER_GATE_X64, MANAGER_GATE_ARM64, desc="hasValidAuth=true")
 
-# Extension 1.7.0 uses agy 1.3.0 --hub: its verified Windows x64 validator
-# has the same cmp/je and token-attachment instructions as Manager 2.19.1.
-# ARM64 extension builds require their own verification before enabling them.
-EXTENSION_GATE = MultiGate(MANAGER_GATE_X64, desc="hub hasValidAuth=true")
+# The extension's agy 1.5.24 --hub backend uses the same verified validator
+# layout as Manager: x64 on x64 builds and arm64 on arm64 builds.
+EXTENSION_GATE = MultiGate(MANAGER_GATE_X64, MANAGER_GATE_ARM64, desc="hub hasValidAuth=true")
+
+# Verified signature manifest layer
+def _platform_name():
+    return "windows" if os.name == "nt" else "macos" if sys.platform == "darwin" else "linux"
+
+def _platform_matches(tag):
+    if tag == "any":
+        return True
+    current = _platform_name()
+    return tag == current or tag.startswith(current + "-")
+
+def _accept_function(name):
+    if name == "cli_arm64_context":
+        return _cli_arm64_context
+    return None
+
+def _gate_from_signature_entry(entry):
+    gate = Gate(base64.b64decode(entry["sig"]), base64.b64decode(entry["patched"]),
+                base64.b64decode(entry["fix"]), offset=entry.get("offset", 0),
+                desc=entry.get("desc", ""), arch=entry["arch"],
+                accept=_accept_function(entry.get("accept")))
+    gate.version = entry.get("version")
+    return gate
+
+def _manifest_source():
+    env = os.environ.get("AGY_MANAGER_SIGNATURES")
+    if env:
+        if env.lower() in ("off", "0", "none", "false"):
+            return None, "disabled by AGY_MANAGER_SIGNATURES"
+        return env, None
+    return signature_cache_path(), None
+
+def _read_manifest_file(path):
+    size = os.path.getsize(path)
+    if size > SIGNATURES_MAX_BYTES:
+        raise SignatureManifestError("manifest is too large")
+    with open(path, "rb") as f:
+        raw = f.read(SIGNATURES_MAX_BYTES + 1)
+    if len(raw) > SIGNATURES_MAX_BYTES:
+        raise SignatureManifestError("manifest is too large")
+    return raw
+
+def signature_bundle():
+    """Return the cached signed bundle state, loading it at most once."""
+    global _SIGNATURE_BUNDLE
+    if _SIGNATURE_BUNDLE is not None:
+        return _SIGNATURE_BUNDLE
+    source, disabled = _manifest_source()
+    state = {"state": "built-in", "source": source, "manifest": None,
+             "gates": {}, "error": None}
+    if disabled:
+        state.update(state="disabled", error=disabled)
+    elif source and os.path.exists(source):
+        try:
+            manifest = decode_signature_manifest(_read_manifest_file(source))
+        except (OSError, SignatureManifestError) as exc:
+            state.update(state="invalid", error=str(exc))
+        else:
+            gates = {}
+            for target in SIGNATURE_TARGETS:
+                entries = [entry for entry in manifest["entries"]
+                           if entry["target"] == target and _platform_matches(entry.get("platform", "any"))]
+                if entries:
+                    gates[target] = MultiGate(*[_gate_from_signature_entry(entry) for entry in entries],
+                                              desc=f"downloaded {target} signature")
+            state.update(state="signed", manifest=manifest, gates=gates)
+    _SIGNATURE_BUNDLE = state
+    return state
+
+def clear_signature_cache():
+    global _SIGNATURE_BUNDLE
+    _SIGNATURE_BUNDLE = None
+
+def _signature_gate(target):
+    return signature_bundle()["gates"].get(target)
+
+def active_gate(target, builtin):
+    """Layer a verified downloaded gate over the built-in fallback."""
+    try:
+        downloaded = _signature_gate(target)
+    except Exception:
+        downloaded = None
+    if downloaded is None:
+        return builtin
+    return LayeredGate(downloaded, builtin, desc=getattr(builtin, "desc", ""))
+
+def active_binary_gates():
+    return (active_gate("cli", CLI_GATE), active_gate("manager", MANAGER_GATE))
 
 def extension_default_paths():
     return _dedup_newest([os.path.join(os.path.expanduser("~"), ".gemini", "bin", _bin("agy"))])
@@ -1845,14 +2106,14 @@ def run_accounts(argv, overrides=None):
 
 # Driver
 SPEC = {
-    "cli":     dict(name="Antigravity CLI",      find=cli_default_paths,     status=functools.partial(gate_status, gate=CLI_GATE),
-                    patch=functools.partial(gate_patch, gate=CLI_GATE, app="CLI", fname=_bin("agy"))),
-    "manager": dict(name="Antigravity Manager",  find=manager_default_bins,  status=functools.partial(gate_status, gate=MANAGER_GATE),
-                    patch=functools.partial(gate_patch, gate=MANAGER_GATE, app="Manager", fname=_bin("language_server"))),
+    "cli":     dict(name="Antigravity CLI",      find=cli_default_paths,     status=functools.partial(gate_status, gate=CLI_GATE, target="cli"),
+                    patch=functools.partial(gate_patch, gate=CLI_GATE, app="CLI", fname=_bin("agy"), target="cli")),
+    "manager": dict(name="Antigravity Manager",  find=manager_default_bins,  status=functools.partial(gate_status, gate=MANAGER_GATE, target="manager"),
+                    patch=functools.partial(gate_patch, gate=MANAGER_GATE, app="Manager", fname=_bin("language_server"), target="manager")),
     "ide":     dict(name="Antigravity IDE",      find=ide_default_mains,     status=ide_status,     patch=ide_patch),
     "extension": dict(name="Antigravity IDE Extension", find=extension_default_paths,
-                      status=functools.partial(gate_status, gate=EXTENSION_GATE),
-                      patch=functools.partial(gate_patch, gate=EXTENSION_GATE, app="IDE Extension", fname=_bin("agy"))),
+                      status=functools.partial(gate_status, gate=EXTENSION_GATE, target="extension"),
+                      patch=functools.partial(gate_patch, gate=EXTENSION_GATE, app="IDE Extension", fname=_bin("agy"), target="extension")),
 }
 
 
@@ -2479,6 +2740,131 @@ def run(action, targets, overrides, macos_disable_library_validation=False):
             warn(f"error: {e}"); rc = 1
     return rc
 
+
+# Signature manifest update commands
+def _read_signature_source(source=None, timeout=20):
+    source = source or os.environ.get("AGY_MANAGER_SIGNATURES_URL") or SIGNATURES_URL
+    parsed = urllib.parse.urlparse(source)
+    if parsed.scheme in ("http", "https"):
+        request = urllib.request.Request(source, headers={
+            "User-Agent": "agy-manager signature updater",
+            "Accept": "application/json",
+        })
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            status = getattr(response, "status", 200)
+            if status != 200:
+                raise SignatureManifestError(f"manifest server returned HTTP {status}")
+            raw = response.read(SIGNATURES_MAX_BYTES + 1)
+    elif parsed.scheme == "file":
+        raw = _read_manifest_file(urllib.request.url2pathname(parsed.path))
+    elif parsed.scheme:
+        raise SignatureManifestError(f"unsupported manifest source scheme: {parsed.scheme}")
+    else:
+        raw = _read_manifest_file(source)
+    if len(raw) > SIGNATURES_MAX_BYTES:
+        raise SignatureManifestError("manifest is too large")
+    return raw, source
+
+def _signature_destination():
+    env = os.environ.get("AGY_MANAGER_SIGNATURES")
+    if env and env.lower() not in ("off", "0", "none", "false"):
+        return env
+    return signature_cache_path()
+
+def install_signature_manifest(raw, destination=None):
+    """Verify and atomically cache a signed manifest."""
+    manifest = decode_signature_manifest(raw)
+    destination = destination or _signature_destination()
+    directory = os.path.dirname(os.path.abspath(destination))
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    fd, staged = tempfile.mkstemp(prefix=".signatures-", dir=directory)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(raw)
+            f.flush()
+            os.fsync(f.fileno())
+        try:
+            os.chmod(staged, 0o600)
+        except OSError:
+            pass
+        os.replace(staged, destination)
+    except Exception:
+        try:
+            os.unlink(staged)
+        except OSError:
+            pass
+        raise
+    clear_signature_cache()
+    return manifest
+
+def update_signatures(source=None, timeout=20):
+    raw, used_source = _read_signature_source(source, timeout)
+    manifest = install_signature_manifest(raw)
+    info(f"signatures: {len(manifest['entries'])} entries generated {manifest['generated']} from {used_source}")
+    return manifest
+
+def run_signatures(argv):
+    sub = (argv[0].lower() if argv else "status")
+    if sub == "status":
+        state = signature_bundle()
+        print("agy-manager - signatures")
+        info(f"default url: {os.environ.get('AGY_MANAGER_SIGNATURES_URL') or SIGNATURES_URL}")
+        info(f"source: {state['source'] or 'built-in'}")
+        if state["source"] != signature_cache_path():
+            info(f"cache: {signature_cache_path()}")
+        if state["state"] == "signed":
+            manifest = state["manifest"]
+            ok(f"active: signed manifest ({len(manifest['entries'])} entries, generated {manifest['generated']})")
+            versions = manifest.get("versions") or {}
+            if versions:
+                info("versions: " + ", ".join(f"{key} {value}" for key, value in sorted(versions.items())))
+            for target in SIGNATURE_TARGETS:
+                count = sum(1 for entry in manifest["entries"] if entry["target"] == target)
+                if count:
+                    ok(f"{target}: {count} signed gate(s) layered over built-in")
+                else:
+                    info(f"{target}: built-in signatures")
+        elif state["state"] == "invalid":
+            warn(f"cached manifest ignored: {state['error']}")
+            info("using built-in signatures")
+        elif state["state"] == "disabled":
+            info("signed manifest disabled; using built-in signatures")
+        else:
+            info("no signed manifest cached; using built-in signatures")
+        return 0
+    if sub == "update":
+        try:
+            update_signatures(argv[1] if len(argv) > 1 else None)
+            return 0
+        except (OSError, ValueError, urllib.error.URLError) as exc:
+            warn(f"signature update failed: {exc}")
+            return 1
+    if sub == "verify":
+        source = argv[1] if len(argv) > 1 else None
+        try:
+            raw, used_source = _read_signature_source(source)
+            manifest = decode_signature_manifest(raw)
+        except (OSError, ValueError, urllib.error.URLError) as exc:
+            warn(f"signature verification failed: {exc}")
+            return 1
+        ok(f"signature verified: {len(manifest['entries'])} entries from {used_source}")
+        return 0
+    if sub == "clear":
+        path = signature_cache_path()
+        try:
+            if os.path.exists(path):
+                os.unlink(path)
+                ok(f"removed {path}")
+            else:
+                info("no cached manifest")
+        except OSError as exc:
+            warn(f"could not remove {path}: {exc}")
+            return 1
+        clear_signature_cache()
+        return 0
+    warn("usage: signatures [status | update [URL|PATH] | verify [URL|PATH] | clear]")
+    return 2
+
 def _status_of(t, path):
     if not path: return "not found"
     try:
@@ -3056,6 +3442,7 @@ def _interactive(console, overrides, macos_disable_library_validation=False):
             questionary.Choice("Patch app(s)", "patch"),
             questionary.Choice("Restore app(s) from backup", "restore"),
             questionary.Choice("Manage accounts", "accounts"),
+            questionary.Choice("Update signatures", "signatures"),
             questionary.Choice("Refresh quotas", "refresh-quotas"),
             questionary.Choice("Refresh status", "refresh"),
             questionary.Choice("Quit", "quit"),
@@ -3064,6 +3451,17 @@ def _interactive(console, overrides, macos_disable_library_validation=False):
         if action in (None, "quit"):
             return 0
         if action in ("refresh", "refresh-quotas"):
+            continue
+        if action == "signatures":
+            _clear_tui(console)
+            console.rule("[bold cyan]signatures[/]")
+            rc = _tui_run(console, "Updating signatures…", run_signatures, ["update"])
+            if rc == 0:
+                refresh_status()
+                console.print("[green]Signature manifest updated.[/]")
+            else:
+                console.print("[yellow]Update failed; built-in signatures remain active.[/]")
+            _tui_ask(console, questionary.press_any_key_to_continue("Enter to return to the menu…", style=qs))
             continue
         if action == "accounts":
             _accounts_menu(console, qs, usage, overrides=overrides); continue
@@ -3097,18 +3495,33 @@ def main(argv=None):
     ap = argparse.ArgumentParser(
         description="Manage the Antigravity environment (patch location gates and manage profiles). "
                     "Run with no arguments for the interactive menu.")
-    ap.add_argument("action", choices=("menu", "status", "patch", "restore", "accounts"), nargs="?",
+    ap.add_argument("action", choices=("menu", "status", "patch", "restore", "accounts", "signatures"), nargs="?",
                     help="menu (default) | status | patch | restore | accounts manager <list|create|open|repair> [name] (macOS) | "
-                         "accounts <cli-manager|ide> <list|save|use|rename|current|logout|rm|usage> [name1] [name2]")
+                         "accounts <cli-manager|ide> <list|save|use|rename|current|logout|rm|usage> [name1] [name2] | "
+                         "signatures <status|update|verify|clear> [URL|PATH]")
     ap.add_argument("targets", nargs="*", default=[], metavar="{" + ",".join(TARGETS) + "}",
                     help="which apps to act on (default: all)")
     for t in TARGETS: ap.add_argument(f"--path-{t}", help=f"explicit path for {t}")
+    ap.add_argument("--update-signatures", action="store_true",
+                    help="refresh the signed signature manifest before running the action")
     ap.add_argument("--macos-disable-library-validation", action="store_true",
                     help="allow an Electron app's main executable to load other/unsigned libraries after ad-hoc signing (macOS patch/menu only)")
     args = ap.parse_args(argv)
 
     if args.macos_disable_library_validation and (sys.platform != "darwin" or args.action not in (None, "menu", "patch")):
         ap.error("--macos-disable-library-validation is only available for patch/menu on macOS")
+
+    if args.action == "signatures":
+        if args.update_signatures:
+            ap.error("--update-signatures cannot be combined with the signatures command")
+        return run_signatures(args.targets)
+
+    if args.update_signatures:
+        try:
+            update_signatures()
+        except (OSError, ValueError, urllib.error.URLError) as exc:
+            warn(f"signature update failed: {exc}")
+            return 1
 
     if args.action == "accounts":
         return run_accounts(args.targets, {t: getattr(args, f"path_{t}") for t in TARGETS})
