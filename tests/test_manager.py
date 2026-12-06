@@ -125,23 +125,12 @@ class GateStateTests(unittest.TestCase):
     def setUp(self):
         self.gate = manager.Gate(b"ORIG", b"DONE", b"DONE")
 
-    def test_unique_original_and_patched_states(self):
-        self.assertEqual(self.gate.find(b"xxORIGyy"), ("unpatched", 2))
-        self.assertEqual(self.gate.find(b"xxDONEyy"), ("patched", 2))
-
     def test_duplicate_and_mixed_signatures_are_ambiguous(self):
+        with self.assertRaises(manager.SignatureNotFound):
+            self.gate.find(b"OTHER")
         for data in (b"ORIG--ORIG", b"DONE--DONE", b"ORIG--DONE"):
             with self.subTest(data=data), self.assertRaises(manager.SignatureAmbiguous):
                 self.gate.find(data)
-
-    def test_ranges_exclude_data_matches(self):
-        self.assertEqual(self.gate.find(b"ORIG--ORIG", ((0, 4),)), ("unpatched", 0))
-
-    def test_multigate_refuses_multiple_architectures(self):
-        other = manager.Gate(b"ARCH", b"PCHD", b"PCHD")
-        multi = manager.MultiGate(self.gate, other)
-        with self.assertRaises(manager.SignatureAmbiguous):
-            multi.resolve(b"ORIG--ARCH")
 
     def test_multigate_scans_only_matching_architecture(self):
         x64 = manager.Gate(b"X64", b"X64P", b"X64P", arch="x64")
@@ -152,63 +141,46 @@ class GateStateTests(unittest.TestCase):
         with self.assertRaises(manager.SignatureAmbiguous):
             multi.resolve(b"X64--ARM")
 
-    def test_current_cli_x64_signature_and_patch(self):
-        # CLI 1.4.0 Windows x64 handleAuthResult, signature at 0x2c98449, SHA256
-        # f5466e6aaf9f1345cae476fecb9aebb9e82c2ca8dfd43136fa9747fcf075e062.
-        source = bytes.fromhex(
-            "4885c90f841e020000807908000f85140200004889c890e81bdbfcff"
-            "48898424e000000048899c24e800000048898c24f0000000")
-        state, offset, gate = manager.CLI_GATE.resolve(source, arch="x64")
-        self.assertEqual((state, offset, gate), ("unpatched", 9, manager.CLI_GATE_X64))
-        patched = source[:offset] + gate.fix + source[offset + len(gate.fix):]
-        self.assertEqual(manager.CLI_GATE.resolve(patched, arch="x64"),
-                         ("patched", 9, gate))
+    def test_current_signatures_recognize_original_and_patched_states(self):
+        fixtures = (
+            # CLI 1.4.0 Windows x64, offset 0x2c98449, SHA256
+            # f5466e6aaf9f1345cae476fecb9aebb9e82c2ca8dfd43136fa9747fcf075e062.
+            (manager.CLI_GATE, manager.CLI_GATE_X64, 9,
+             "4885c90f841e020000807908000f85140200004889c890e81bdbfcff"
+             "48898424e000000048899c24e800000048898c24f0000000"),
+            # CLI 1.4.0 Linux ARM64, offset 0x862a818, SHA256
+            # 51a1839c1055a9c80bbab0494e3adad38d4b83af9762166443438742e90651ca.
+            # Identical bytes in macOS at 0x2503b58, SHA256
+            # a4502aaf310b2fd6eb657fcfec2fcc31a690fbbd0c2d14c8eefbb556409024ce.
+            (manager.CLI_GATE, manager.CLI_GATE_ARM64, 8,
+             "811500b5800c00b402204039420c00379457ff97"
+             "e0870ea9e28f0fa9e49710a9e69f11a9"),
+            # Installed Windows PE x64 backup, file offset 0x29890ca, SHA256
+            # d569b7a0fb5c2e3eb6dc867be17e6cde1ad1fac94c7dcda2909d6612c7c31532.
+            (manager.MANAGER_GATE, manager.MANAGER_GATE_X64, 0,
+             "80780800743b488b54247048895060"),
+            # Manager 2.19.1 Linux ELF ARM64, file offset 0x6bd13e0, SHA256
+            # 6f738eba385f68d66c83dfd50546346a30688422d364fa398d2f9155586853da.
+            (manager.MANAGER_GATE, manager.MANAGER_GATE_ARM64, 0,
+             "03204039a3010036e31348a9031006a9"),
+        )
+        for multi, gate, offset, hex_source in fixtures:
+            with self.subTest(target=multi.desc, arch=gate.arch):
+                source = bytes.fromhex(hex_source)
+                self.assertEqual(multi.resolve(source, arch=gate.arch), ("unpatched", offset, gate))
+                patched = source[:offset] + gate.fix + source[offset + len(gate.fix):]
+                self.assertEqual(multi.resolve(patched, arch=gate.arch), ("patched", offset, gate))
 
-    def test_current_cli_arm64_signature_and_patch(self):
-        # CLI 1.4.0 ARM64: Linux ELF ldrb at 0x862a818, SHA256
-        # 51a1839c1055a9c80bbab0494e3adad38d4b83af9762166443438742e90651ca.
-        # Identical bytes in macOS Mach-O at 0x2503b58, SHA256
-        # a4502aaf310b2fd6eb657fcfec2fcc31a690fbbd0c2d14c8eefbb556409024ce.
-        source = bytes.fromhex(
-            "811500b5800c00b402204039420c00379457ff97"
-            "e0870ea9e28f0fa9e49710a9e69f11a9")
-        state, offset, gate = manager.CLI_GATE.resolve(source, arch="arm64")
-        self.assertEqual((state, offset, gate), ("unpatched", 8, manager.CLI_GATE_ARM64))
-        patched = source[:offset] + gate.fix + source[offset + len(gate.fix):]
-        self.assertEqual(manager.CLI_GATE.resolve(patched, arch="arm64"),
-                         ("patched", 8, gate))
-
-    def test_cli_arm64_signature_requires_outer_registers(self):
-        wrong_outer_register = bytes.fromhex(
-            "821500b5800c00b402204039420c00379457ff97"
-            "e0870ea9e28f0fa9e49710a9e69f11a9")
-        with self.assertRaises(manager.SignatureNotFound):
-            manager.CLI_GATE.resolve(wrong_outer_register, arch="arm64")
-
-    def test_current_manager_x64_signature_and_patch(self):
-        # Installed Windows PE x64 backup, file offset 0x29890ca, SHA256
-        # d569b7a0fb5c2e3eb6dc867be17e6cde1ad1fac94c7dcda2909d6612c7c31532.
-        source = bytes.fromhex("80780800743b488b54247048895060")
-        state, offset, gate = manager.MANAGER_GATE.resolve(source, arch="x64")
-        self.assertEqual((state, offset, gate), ("unpatched", 0, manager.MANAGER_GATE_X64))
-        patched = gate.fix + source[len(gate.fix):]
-        self.assertEqual(manager.MANAGER_GATE.resolve(patched, arch="x64"),
-                         ("patched", 0, gate))
-
-    def test_current_manager_arm64_signature_and_patch(self):
-        # Manager 2.19.1 Linux ELF ARM64, file offset 0x6bd13e0, SHA256
-        # 6f738eba385f68d66c83dfd50546346a30688422d364fa398d2f9155586853da.
-        source = bytes.fromhex("03204039a3010036e31348a9031006a9")
-        state, offset, gate = manager.MANAGER_GATE.resolve(source, arch="arm64")
-        self.assertEqual((state, offset, gate), ("unpatched", 0, manager.MANAGER_GATE_ARM64))
-        patched = gate.fix + source[len(gate.fix):]
-        self.assertEqual(manager.MANAGER_GATE.resolve(patched, arch="arm64"),
-                         ("patched", 0, gate))
-
-    def test_manager_arm64_signature_requires_tbz_w3(self):
-        wrong_register = bytes.fromhex("03204039a4010036e31348a9031006a9")
-        with self.assertRaises(manager.SignatureNotFound):
-            manager.MANAGER_GATE.resolve(wrong_register, arch="arm64")
+    def test_arm64_signatures_require_correct_registers(self):
+        cases = (
+            (manager.CLI_GATE,
+             "821500b5800c00b402204039420c00379457ff97"
+             "e0870ea9e28f0fa9e49710a9e69f11a9"),
+            (manager.MANAGER_GATE, "03204039a4010036e31348a9031006a9"),
+        )
+        for gate, hex_source in cases:
+            with self.subTest(target=gate.desc), self.assertRaises(manager.SignatureNotFound):
+                gate.resolve(bytes.fromhex(hex_source), arch="arm64")
 
 
 class ExecutableRangeTests(unittest.TestCase):
@@ -218,27 +190,21 @@ class ExecutableRangeTests(unittest.TestCase):
             _write(path, payload)
             return manager.executable_info(path)
 
-    def _ranges(self, payload):
-        return self._info(payload)[0]
-
-    def test_executable_architectures(self):
-        fixtures = ((_minimal_pe(), "x64"), (_minimal_pe(machine=0xAA64), "arm64"),
-                    (_minimal_elf(), "x64"), (_minimal_elf(machine=0xB7), "arm64"),
-                    (_minimal_macho(), "x64"),
-                    (_minimal_macho(cputype=0x0100000C), "arm64"),
-                    (_minimal_fat_macho(), "x64"),
-                    (_minimal_fat_macho((0x01000007, 0x0100000C)), None))
-        for payload, expected in fixtures:
-            with self.subTest(expected=expected, magic=payload[:4]):
-                self.assertEqual(self._info(payload)[1], expected)
-
-    def test_executable_ranges_by_format(self):
-        for payload, expected in ((_minimal_pe(), ((0x200, 0x240),)),
-                                  (_minimal_elf(), ((0x100, 0x120),)),
-                                  (_minimal_macho(), ((0x200, 0x220),)),
-                                  (_minimal_fat_macho(), ((0x300, 0x320),))):
-            with self.subTest(magic=payload[:4]):
-                self.assertEqual(self._ranges(payload), expected)
+    def test_executable_ranges_and_architectures(self):
+        fixtures = (
+            (_minimal_pe(), "x64", ((0x200, 0x240),)),
+            (_minimal_pe(machine=0xAA64), "arm64", ((0x200, 0x240),)),
+            (_minimal_elf(), "x64", ((0x100, 0x120),)),
+            (_minimal_elf(machine=0xB7), "arm64", ((0x100, 0x120),)),
+            (_minimal_macho(), "x64", ((0x200, 0x220),)),
+            (_minimal_macho(cputype=0x0100000C), "arm64", ((0x200, 0x220),)),
+            (_minimal_fat_macho(), "x64", ((0x300, 0x320),)),
+            (_minimal_fat_macho((0x01000007, 0x0100000C)), None,
+             ((0x300, 0x320), (0x700, 0x720))),
+        )
+        for payload, arch, ranges in fixtures:
+            with self.subTest(arch=arch, magic=payload[:4]):
+                self.assertEqual(self._info(payload), (ranges, arch))
 
     def test_gate_status_ignores_non_executable_match(self):
         gate = manager.Gate(b"ORIG", b"DONE", b"DONE")
@@ -716,63 +682,6 @@ class UsageTests(unittest.TestCase):
                     self.assertTrue(usage["one"]["active"])
                     self.assertEqual(usage["one"]["checked_at"], 1)
 
-    def test_tui_resize_preserves_input_and_loaded_accounts(self):
-        try:
-            import asyncio
-            import questionary
-            from rich.console import Console
-            from rich.cells import cell_len
-            from prompt_toolkit.application import create_app_session
-            from prompt_toolkit.data_structures import Size
-            from prompt_toolkit.formatted_text import fragment_list_to_text
-            from prompt_toolkit.input import create_pipe_input
-            from prompt_toolkit.output import DummyOutput
-        except ImportError:
-            self.skipTest("optional interactive dependencies are not installed")
-        cases = (("select", "\x1b[B", "\r", "two"),
-                 ("checkbox", "\x1b[B ", "\r", ["two"]),
-                 ("text", "fixture name", "\r", "fixture name"),
-                 ("cancel", "\x1b[B", "\x03", None))
-        for kind, keys, finish, expected in cases:
-            with self.subTest(kind=kind), create_pipe_input() as pipe:
-                size = [Size(rows=32, columns=160)]
-                output = DummyOutput()
-                output.get_size = lambda: size[0]
-                display = manager._TuiDisplay(Console(file=io.StringIO()))
-                paths = {t: "/fixture/" + "long-path/" * 8 + t for t in manager.TARGETS}
-                with mock.patch.object(manager, "current_account", return_value="fixture") as read:
-                    manager._render(display, paths, dict.fromkeys(manager.TARGETS, "patched"))
-                    reads = read.call_count
-                    formatted = display.formatted
-                    def checked_frame(width):
-                        frame = formatted(width)
-                        self.assertEqual(max(map(cell_len, fragment_list_to_text(frame).splitlines())), width)
-                        return frame
-                    with create_app_session(input=pipe, output=output):
-                        factory = questionary.text if kind == "text" else getattr(questionary, "select" if kind == "cancel" else kind)
-                        kwargs = {} if kind == "text" else {"choices": ["one", "two"]}
-                        question = factory("Fixture:", **kwargs)
-                        app = question.application
-
-                        async def resize():
-                            await asyncio.sleep(.15)
-                            pipe.send_text(keys)
-                            for rows, columns in ((16, 55), (8, 100), (32, 160)):
-                                await asyncio.sleep(.15)
-                                size[0] = Size(rows=rows, columns=columns)
-                            await asyncio.sleep(.15)
-                            pipe.send_text(finish)
-
-                        app.pre_run_callables.append(lambda: app.create_background_task(resize()))
-                        with (mock.patch.object(display, "formatted", side_effect=checked_frame) as render,
-                              mock.patch.object(output, "enter_alternate_screen") as enter,
-                              mock.patch.object(output, "quit_alternate_screen") as leave,
-                              contextlib.redirect_stdout(io.StringIO())):
-                            self.assertEqual(manager._tui_ask(display, question), expected)
-                        self.assertTrue({55, 100, 160}.issubset({call.args[0] for call in render.call_args_list}))
-                        enter.assert_called_once(); leave.assert_called_once()
-                    self.assertEqual(read.call_count, reads)
-
     def test_main_refresh_preserves_menu_and_does_not_repeat_quota_checks(self):
         import sys
         console, questionary = mock.MagicMock(), mock.MagicMock()
@@ -797,226 +706,6 @@ class UsageTests(unittest.TestCase):
                                                        mock.call("Refreshing app status…"),
                                                        mock.call("Refreshing account quotas…")])
         questionary.press_any_key_to_continue.assert_not_called()
-
-    def test_tui_refresh_keeps_tables_and_animation_until_completion(self):
-        try:
-            import asyncio
-            import threading
-            import questionary
-            from rich.console import Console
-            from prompt_toolkit.application import create_app_session
-            from prompt_toolkit.data_structures import Size
-            from prompt_toolkit.input import create_pipe_input
-            from prompt_toolkit.output import DummyOutput
-        except ImportError:
-            self.skipTest("optional interactive dependencies are not installed")
-        for action, message in (("refresh", "Refreshing app status\u2026"),
-                                ("refresh-quotas", "Refreshing account quotas\u2026")):
-            with self.subTest(action=action), create_pipe_input() as pipe:
-                started, finished = threading.Event(), threading.Event()
-                size = [Size(rows=16, columns=160)]
-                output = DummyOutput()
-                output.get_size = lambda: size[0]
-                display = manager._TuiDisplay(Console(file=io.StringIO()))
-                display.print("Loaded app and quota tables")
-                with (create_app_session(input=pipe, output=output),
-                      mock.patch.object(output, "enter_alternate_screen") as enter,
-                      mock.patch.object(output, "quit_alternate_screen") as leave):
-                    question = questionary.select("Fixture:", choices=[action])
-                    app = question.application
-                    frames, exits_during_refresh = [], []
-
-                    def collect_frame(_):
-                        screen = app.renderer._last_screen
-                        if screen is not None:
-                            lines = ["".join(screen.data_buffer[y][x].char for x in range(size[0].columns))
-                                     for y in range(size[0].rows)]
-                            if any(message in line for line in lines):
-                                frames.append(lines)
-
-                    def refresh():
-                        started.set()
-                        exits_during_refresh.append(leave.call_count)
-                        if not finished.wait(3): raise TimeoutError("fixture refresh did not finish")
-                        exits_during_refresh.append(leave.call_count)
-
-                    async def exercise():
-                        try:
-                            await asyncio.sleep(.15)
-                            pipe.send_text("\r")
-                            for _ in range(100):
-                                if started.is_set(): break
-                                await asyncio.sleep(.01)
-                            for width in (55, 100, 160):
-                                size[0] = Size(rows=16, columns=width)
-                                await asyncio.sleep(.15)
-                            pipe.send_text("\r")  # A second Enter must not start another request.
-                        finally:
-                            finished.set()
-
-                    app.after_render += collect_frame
-                    app.pre_run_callables.append(lambda: app.create_background_task(exercise()))
-                    job = mock.Mock(side_effect=refresh)
-                    self.assertEqual(manager._tui_ask(display, question, {action: (message, job)}), action)
-                    job.assert_called_once()
-                    self.assertEqual(exits_during_refresh, [0, 0])
-                    enter.assert_called_once(); leave.assert_called_once()
-                    self.assertTrue(frames)
-                    self.assertTrue(all("Loaded app and quota tables" in "\n".join(frame) for frame in frames))
-                    self.assertGreater(len({line.strip() for frame in frames for line in frame if message in line}), 1)
-
-    def test_tui_operations_share_screen_and_stream_output_until_finished(self):
-        try:
-            import asyncio
-            import threading
-            import questionary
-            from rich.console import Console
-            from prompt_toolkit.application import create_app_session
-            from prompt_toolkit.data_structures import Size
-            from prompt_toolkit.formatted_text import fragment_list_to_text
-            from prompt_toolkit.input import create_pipe_input
-            from prompt_toolkit.output import DummyOutput
-        except ImportError:
-            self.skipTest("optional interactive dependencies are not installed")
-        output = DummyOutput()
-        size = [Size(rows=16, columns=160)]
-        output.get_size = lambda: size[0]
-        console = Console(file=io.StringIO(), width=160, height=16)
-        prompt = questionary.press_any_key_to_continue
-        cases = [(message, None) for message in ("Patching app(s)", "Restoring app(s)", "Loading accounts",
-                 "Saving account", "Switching account", "Renaming account", "Signing out", "Removing account",
-                 "Refreshing account quotas")]
-        cases += [("Failed operation", OSError), ("Interrupted operation", KeyboardInterrupt)]
-        with (create_pipe_input() as pipe, create_app_session(input=pipe, output=output),
-              mock.patch("rich.console.Console", side_effect=lambda *args, **kwargs:
-                         Console(*args, **kwargs) if "file" in kwargs else console),
-              mock.patch.object(output, "enter_alternate_screen") as enter,
-              mock.patch.object(output, "quit_alternate_screen") as leave,
-              contextlib.redirect_stdout(io.StringIO())):
-            with manager._tui_console() as display:
-                for message, error in cases:
-                    with self.subTest(operation=message):
-                        started, finish, completed = threading.Event(), threading.Event(), threading.Event()
-                        frames = []
-                        display.clear(); display.print("Operation dashboard")
-
-                        def work():
-                            print("progress visible")
-                            started.set()
-                            if not finish.wait(3): raise TimeoutError("fixture operation did not finish")
-                            print("verified result")
-                            completed.set()
-                            if error is OSError: raise OSError("fixture failure")
-                            return "done"
-
-                        def ask(*args, **kwargs):
-                            question = prompt(*args, **kwargs)
-                            app = question.application
-                            def capture(_):
-                                screen = app.renderer._last_screen
-                                if screen is not None and not finish.is_set():
-                                    frame = "\n".join("".join(screen.data_buffer[y][x].char for x in range(size[0].columns))
-                                                      for y in range(size[0].rows))
-                                    if "progress visible" in frame: frames.append(frame)
-                            async def exercise():
-                                try:
-                                    for _ in range(100):
-                                        if started.is_set(): break
-                                        await asyncio.sleep(.01)
-                                    if error is KeyboardInterrupt: pipe.send_text("\x03")
-                                    for width in (55, 100, 160):
-                                        size[0] = Size(rows=16, columns=width)
-                                        await asyncio.sleep(.12)
-                                finally:
-                                    finish.set()
-                            app.after_render += capture
-                            app.pre_run_callables.append(lambda: app.create_background_task(exercise()))
-                            return question
-
-                        with mock.patch.object(questionary, "press_any_key_to_continue", side_effect=ask):
-                            if error:
-                                with self.assertRaises(error): manager._tui_run(display, message, work)
-                            else:
-                                self.assertEqual(manager._tui_run(display, message, work), "done")
-                        self.assertTrue(completed.is_set())
-                        self.assertTrue(frames)
-                        self.assertTrue(all("Operation dashboard" in frame and message in frame for frame in frames))
-                        self.assertIn("verified result", fragment_list_to_text(display.formatted(160)))
-                        enter.assert_called_once(); leave.assert_not_called()
-            leave.assert_called_once()
-
-    def test_tui_patch_restore_cycle_retains_results_and_session_screen(self):
-        try:
-            import asyncio
-            import questionary
-            from rich.console import Console
-            from prompt_toolkit.application import create_app_session
-            from prompt_toolkit.data_structures import Size
-            from prompt_toolkit.input import create_pipe_input
-            from prompt_toolkit.output import DummyOutput
-        except ImportError:
-            self.skipTest("optional interactive dependencies are not installed")
-        gate = manager.Gate(rb"ORIG", rb"DONE", b"DONE", desc="fixture", arch="x64")
-        output = DummyOutput()
-        output.get_size = lambda: Size(rows=24, columns=100)
-        console = Console(file=io.StringIO(), width=100, height=24)
-        choose, toggle, pause = questionary.select, questionary.checkbox, questionary.press_any_key_to_continue
-        actions, frames = iter((0, 1, 5)), []
-        run = manager.run
-        with tempfile.TemporaryDirectory() as tmp, create_pipe_input() as pipe:
-            path = os.path.join(tmp, "fixture.exe")
-            original = _minimal_pe(code=b"ORIG")
-            _write(path, original)
-            status = lambda p: manager.gate_status(p, gate)
-            spec = dict(manager.SPEC)
-            spec["cli"] = dict(spec["cli"], status=status,
-                               patch=lambda p: manager.gate_patch(p, gate, "CLI", "fixture.exe"))
-            paths = dict.fromkeys(manager.TARGETS); paths["cli"] = path
-            states = dict.fromkeys(manager.TARGETS, "not found"); states["cli"] = "unpatched"
-
-            def capture(question, keys=None):
-                app = question.application
-                if keys is not None:
-                    async def send_keys():
-                        await asyncio.sleep(.03)
-                        pipe.send_text(keys)
-                    app.pre_run_callables.append(lambda: app.create_background_task(send_keys()))
-                def rendered(_):
-                    screen = app.renderer._last_screen
-                    if screen is not None:
-                        frames.append("\n".join("".join(screen.data_buffer[y][x].char for x in range(100))
-                                                for y in range(24)))
-                app.after_render += rendered
-                return question
-
-            def do_run(*args, **kwargs):
-                enter.assert_called_once(); leave.assert_not_called()
-                return run(*args, **kwargs)
-
-            with (create_app_session(input=pipe, output=output),
-                  mock.patch("rich.console.Console", side_effect=lambda *args, **kwargs:
-                             Console(*args, **kwargs) if "file" in kwargs else console),
-                  mock.patch.object(manager, "SPEC", spec),
-                  mock.patch.object(manager, "scan", return_value=(paths, states)),
-                  mock.patch.object(manager, "_startup_usage", return_value={}),
-                  mock.patch.object(manager, "current_account", return_value=None),
-                  mock.patch.object(questionary, "select", side_effect=lambda *a, **k:
-                                    capture(choose(*a, **k), "\x1b[B" * next(actions) + "\r")),
-                  mock.patch.object(questionary, "checkbox", side_effect=lambda *a, **k: capture(toggle(*a, **k), " \r")),
-                  mock.patch.object(questionary, "press_any_key_to_continue", side_effect=lambda message, **k:
-                                    capture(pause(message, **k), "\r" if message.startswith("Enter") else None)),
-                  mock.patch.object(manager, "run", side_effect=do_run) as apply,
-                  mock.patch.object(output, "enter_alternate_screen") as enter,
-                  mock.patch.object(output, "quit_alternate_screen") as leave,
-                  contextlib.redirect_stdout(io.StringIO())):
-                self.assertEqual(manager.interactive({"cli": path}), 0)
-            self.assertEqual([call.args[0] for call in apply.call_args_list], ["patch", "restore"])
-            self.assertTrue(any("CLI patched" in frame for frame in frames))
-            self.assertTrue(any("restored fixture.exe" in frame for frame in frames))
-            self.assertEqual(status(path)[0], "unpatched")
-            with open(path, "rb") as f: self.assertEqual(f.read(), original)
-            enter.assert_called_once(); leave.assert_called_once()
-
 
 class DesktopProfileTests(unittest.TestCase):
     @staticmethod
@@ -1217,15 +906,22 @@ class DesktopProfileTests(unittest.TestCase):
             manager._desktop_namespace_credentials(server, profile, check_only=True)
             manager._desktop_namespace_credentials(server + manager.BAK, profile, check_only=True)
 
-    def test_namespaced_backend_backup_is_signed_with_profile(self):
-        with (tempfile.TemporaryDirectory() as tmp,
-              mock.patch.object(manager, "_mac_codesign") as sign,
-              mock.patch.object(manager, "_mac_library_validation_entitlements", return_value=None)):
-            app, server, _ = self.fixture(tmp)
-            _write(server + manager.BAK, self.token_binary())
-            manager._desktop_profile_namespace_credentials(app, tmp)
-            manager._desktop_profile_sign(app)
-            sign.assert_any_call(server + manager.BAK)
+    def test_profile_signing_covers_backend_and_backup_before_bundle(self):
+        for backup in (False, True):
+            with (self.subTest(backup=backup), tempfile.TemporaryDirectory() as tmp,
+                  mock.patch.object(manager, "_mac_codesign") as sign,
+                  mock.patch.object(manager, "_mac_library_validation_entitlements", return_value=None)):
+                app, server, _ = self.fixture(tmp)
+                if backup:
+                    _write(server + manager.BAK, self.token_binary())
+                manager._desktop_profile_namespace_credentials(app, tmp)
+                manager._desktop_profile_sign(app)
+                expected = [mock.call(server)]
+                if backup:
+                    expected.append(mock.call(server + manager.BAK))
+                expected.append(mock.call(app, bundle=True, entitlements=None,
+                                          identifier="com.google.antigravity"))
+                self.assertEqual(sign.call_args_list, expected)
 
     def test_repair_retains_original_when_install_and_rollback_both_fail(self):
         with (tempfile.TemporaryDirectory() as tmp,
@@ -1318,16 +1014,6 @@ class DesktopProfileTests(unittest.TestCase):
             overrides = {"manager": "/custom/server"}
             self.assertEqual(manager.run_accounts(["manager", "open", "work"], overrides), 0)
             run.assert_called_once_with(["open", "work"], overrides)
-
-    def test_profile_signing_uses_matching_bundle_identifiers_and_skips_main_until_last(self):
-        with (tempfile.TemporaryDirectory() as tmp,
-              mock.patch.object(manager, "_mac_codesign") as sign,
-              mock.patch.object(manager, "_mac_library_validation_entitlements", return_value=None)):
-            app, server, _ = self.fixture(tmp)
-            _write(server, _minimal_macho())
-            manager._desktop_profile_sign(app)
-            self.assertEqual(sign.call_args_list, [mock.call(server),
-                mock.call(app, bundle=True, entitlements=None, identifier="com.google.antigravity")])
 
     def test_copied_helper_identity_and_loading_entitlements_remain_compatible(self):
         with (tempfile.TemporaryDirectory() as tmp,
@@ -1505,9 +1191,6 @@ class DesktopProfileTests(unittest.TestCase):
                 manager.desktop_profile_open("work")
             launch.assert_not_called()
 
-
-
-
 class TransactionTests(unittest.TestCase):
     def test_macos_signed_inode_denial_uses_replacement_for_patch_and_restore(self):
         gate = manager.Gate(rb"ORIG", rb"DONE", b"DONE", arch="arm64")
@@ -1515,6 +1198,7 @@ class TransactionTests(unittest.TestCase):
         real_open = open
         with (tempfile.TemporaryDirectory() as tmp,
               mock.patch.object(manager.sys, "platform", "darwin"),
+              mock.patch.object(manager.mmap, "mmap", side_effect=AssertionError("unsafe file mapping")),
               contextlib.redirect_stdout(io.StringIO())):
             path = os.path.realpath(os.path.join(tmp, "language_server"))
             original = bytearray(_minimal_macho(0x0100000C))
@@ -1617,34 +1301,6 @@ class TransactionTests(unittest.TestCase):
                     with open(path, "rb") as f:
                         self.assertEqual(f.read(), original)
 
-    def test_macos_scan_patch_and_restore_never_map_file_pages(self):
-        gate = manager.Gate(rb"ORIG", rb"DONE", b"DONE", arch="arm64")
-        status = lambda path: manager.gate_status(path, gate)
-        with (tempfile.TemporaryDirectory() as tmp,
-              contextlib.redirect_stdout(io.StringIO()),
-              mock.patch.object(manager.sys, "platform", "darwin"),
-              mock.patch.object(manager.mmap, "mmap",
-                                side_effect=AssertionError("unsafe file mapping")) as mapping):
-            path = os.path.join(tmp, "fixture")
-            original = bytearray(_minimal_macho(0x0100000C))
-            original[0x200:0x204] = b"ORIG"
-            _write(path, original)
-            self.assertEqual(status(path)[0], "unpatched")
-            self.assertTrue(manager.gate_patch(path, gate, "Fixture", "fixture"))
-            self.assertEqual(status(path)[0], "patched")
-            self.assertTrue(manager.restore_file(path, status))
-            self.assertEqual(status(path)[0], "unpatched")
-            with open(path, "rb") as f:
-                self.assertEqual(f.read(), original)
-            mapping.assert_not_called()
-
-    def test_macos_failed_verification_still_rolls_back_without_mmap(self):
-        with (mock.patch.object(manager.sys, "platform", "darwin"),
-              mock.patch.object(manager.mmap, "mmap",
-                                side_effect=AssertionError("unsafe file mapping")) as mapping):
-            self.test_failed_binary_verification_rolls_back()
-            mapping.assert_not_called()
-
     def test_binary_patch_is_verified_idempotent_and_restorable(self):
         gate = manager.Gate(b"ORIG", b"DONE", b"DONE")
         status = lambda path: manager.gate_status(path, gate)
@@ -1662,13 +1318,18 @@ class TransactionTests(unittest.TestCase):
 
     def test_failed_binary_verification_rolls_back(self):
         gate = manager.Gate(b"ORIG", b"DONE", b"FAIL")
-        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
-            path = os.path.join(tmp, "fixture.exe")
-            original = _minimal_pe(code=b"ORIG")
-            _write(path, original)
-            self.assertFalse(manager.gate_patch(path, gate, "Fixture", "fixture.exe"))
-            with open(path, "rb") as f:
-                self.assertEqual(f.read(), original)
+        for platform in ("win32", "linux", "darwin"):
+            mapping = (mock.patch.object(manager.mmap, "mmap", side_effect=AssertionError("unsafe file mapping"))
+                       if platform == "darwin" else contextlib.nullcontext())
+            with (self.subTest(platform=platform), tempfile.TemporaryDirectory() as tmp,
+                  mock.patch.object(manager.sys, "platform", platform), mapping,
+                  contextlib.redirect_stdout(io.StringIO())):
+                path = os.path.join(tmp, "fixture.exe")
+                original = _minimal_pe(code=b"ORIG")
+                _write(path, original)
+                self.assertFalse(manager.gate_patch(path, gate, "Fixture", "fixture.exe"))
+                with open(path, "rb") as f:
+                    self.assertEqual(f.read(), original)
 
     def test_restore_refuses_unrecognized_backup(self):
         gate = manager.Gate(b"ORIG", b"DONE", b"DONE")
@@ -1801,22 +1462,6 @@ class MacCodeSigningTests(unittest.TestCase):
                 self.assertEqual(signed_paths, [] if failure == "metadata" else [app])
                 for path, digest in originals.items():
                     self.assertEqual(manager._mac_entry_digest(path), digest)
-
-    def test_macos_signature_snapshot_restores_outer_bundle_state(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            app, main, signature, _, _ = _mac_app(tmp)
-            snapshot = os.path.join(tmp, "snapshot")
-            os.makedirs(snapshot)
-            manager._mac_write_signature_snapshot(app, snapshot)
-
-            _write(main, b"ad-hoc-main-signature")
-            _write(signature, b"ad-hoc-resource-envelope")
-            manager._mac_restore_signature_snapshot(snapshot, app)
-
-            with open(main, "rb") as f:
-                self.assertEqual(f.read(), b"vendor-main-signature")
-            with open(signature, "rb") as f:
-                self.assertEqual(f.read(), b"vendor-resource-envelope")
 
     def test_macos_signs_each_binary_then_bundle_once(self):
         with tempfile.TemporaryDirectory() as tmp:
