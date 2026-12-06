@@ -163,6 +163,10 @@ class GateStateTests(unittest.TestCase):
             # aeb6f3dd0220054226da07c1294a169033a2cb1034cdda4ebd48d1a5fb0b99bf.
             (manager.MANAGER_GATE, manager.MANAGER_GATE_ARM64, 0,
              "03204039a3010036e31348a9031006a9"),
+            # Extension 1.14.0 / agy 1.5.25 Windows x64, offset 0x2748ed4, SHA256
+            # c6b97f2ed1745ebca73357ef7299e16f65f03dc36e60a7e1a6c26121e0d6e954.
+            (manager.EXTENSION_GATE, manager.MANAGER_GATE_X64, 0,
+             "80780800743e488b54247848895060"),
         )
         for multi, gate, offset, hex_source in fixtures:
             with self.subTest(target=multi.desc, arch=gate.arch):
@@ -230,15 +234,15 @@ class ExecutableRangeTests(unittest.TestCase):
 class ExtensionTests(unittest.TestCase):
     @staticmethod
     def hub_code():
-        # agy 1.3.0 Windows x64, PersonalAuthValidator.Validate at 0x289100a.
-        # Original SHA256: c1b0001989c4051a41f5104484de182db5014fa155053c8088baacf1663063bf.
-        return bytes.fromhex("80780800743b488b54247048895060")
+        # agy 1.5.25 Windows x64, PersonalAuthValidator.Validate gate at 0x2748ed4.
+        # Original SHA256: c6b97f2ed1745ebca73357ef7299e16f65f03dc36e60a7e1a6c26121e0d6e954.
+        return bytes.fromhex("80780800743e488b54247848895060")
 
     @classmethod
     def binary(cls, shared=False):
         code = cls.hub_code()
         if shared:
-            # CLI 1.4.0 Windows x64 gate alongside the agy 1.3.0 hub validator.
+            # CLI 1.4.0 Windows x64 gate alongside the agy 1.5.25 hub validator.
             code = bytes.fromhex(
                 "4885c90f841e020000807908000f85140200004889c890e81bdbfcff"
                 "48898424e000000048899c24e800000048898c24f0000000") + b"\x90" * 7 + code
@@ -282,7 +286,7 @@ class ExtensionTests(unittest.TestCase):
                 self.assertEqual(manager.main(["patch", *order, *args]), 0)
                 for target in order:
                     self.assertEqual(manager.SPEC[target]["status"](path)[0], "patched")
-                self.assertEqual(manager.gate_status(path, manager.MANAGER_GATE)[0], "unknown")
+                self.assertEqual(manager.gate_status(path, manager.MANAGER_GATE)[0], "patched")
                 self.assertEqual(manager.main(["status", "extension", *args]), 0)
                 self.assertEqual(manager.main(["patch", "extension", *args]), 0)
                 with open(path + manager.BAK, "rb") as f:
@@ -294,7 +298,7 @@ class ExtensionTests(unittest.TestCase):
                     self.assertEqual(f.read(), original)
 
     def test_failed_second_gate_restores_first_gate_and_preserves_clean_backup(self):
-        for first, second, gate in (("cli", "extension", manager.EXTENSION_GATE_X64),
+        for first, second, gate in (("cli", "extension", manager.MANAGER_GATE_X64),
                                     ("extension", "cli", manager.CLI_GATE_X64)):
             with (self.subTest(first=first), tempfile.TemporaryDirectory() as tmp,
                   contextlib.redirect_stdout(io.StringIO())):
