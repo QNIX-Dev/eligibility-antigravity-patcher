@@ -86,7 +86,7 @@ def _binary_backup_matches(path, bak):
         if arch != current_arch or os.path.getsize(path) != os.path.getsize(bak):
             return False
         with mapped(bak) as saved, mapped(path) as current:
-            for gate in (CLI_GATE, MANAGER_GATE):
+            for gate in (CLI_GATE, MANAGER_GATE, EXTENSION_GATE):
                 try:
                     state, off, g = gate.resolve(saved, ranges, arch)
                 except SignatureNotFound:
@@ -120,12 +120,12 @@ def make_backup(path, binary=False):
     bak = path + BAK
     if os.path.exists(bak):
         if _files_equal(path, bak):
-            if not binary or not any(gate_status(bak, gate)[0] == "patched" for gate in (CLI_GATE, MANAGER_GATE)):
+            if not binary or not any(gate_status(bak, gate)[0] == "patched" for gate in (CLI_GATE, MANAGER_GATE, EXTENSION_GATE)):
                 return bak
             raise OSError("backup already contains a binary patch; restore a pristine original before applying another target")
         if binary and _binary_backup_matches(path, bak):
             return bak
-    if binary and any(gate_status(path, gate)[0] == "patched" for gate in (CLI_GATE, MANAGER_GATE)):
+    if binary and any(gate_status(path, gate)[0] == "patched" for gate in (CLI_GATE, MANAGER_GATE, EXTENSION_GATE)):
         raise OSError("cannot verify a pristine backup for the existing binary patch; restore the original before applying another target")
     if os.path.exists(bak):
         info(f"backup is stale (app updated) — refreshing {os.path.basename(path)}{BAK}")
@@ -660,14 +660,14 @@ def cli_default_paths():
     return _dedup_newest(cands)
 
 # Manager auth result
-# Manager 2.19.1 Windows x64: force hasValidAuth and fall through to token attachment.
-# cmp byte[rax+8],0 ; je ; mov rdx,[rsp+0x70] ; mov [rax+0x60],rdx
+# Manager 2.38.0 Windows x64: force hasValidAuth and fall through to token attachment.
+# cmp byte[rax+8],0 ; je ; mov rdx,[rsp+0x78] ; mov [rax+0x60],rdx
 # Replacing cmp/je with mov byte[rax+8],1 ; nop*2 selects the success path.
-MANAGER_GATE_X64 = Gate(rb"\x80\x78\x08\x00\x74.\x48\x8b\x54\x24\x70\x48\x89\x50\x60",
-                        rb"\xc6\x40\x08\x01\x90\x90\x48\x8b\x54\x24\x70\x48\x89\x50\x60",
+MANAGER_GATE_X64 = Gate(rb"\x80\x78\x08\x00\x74.\x48\x8b\x54\x24\x78\x48\x89\x50\x60",
+                        rb"\xc6\x40\x08\x01\x90\x90\x48\x8b\x54\x24\x78\x48\x89\x50\x60",
                         b"\xc6\x40\x08\x01\x90\x90", desc="hasValidAuth=true", arch="x64")
 
-# Manager 2.19.1 Linux arm64: verified against the archive's language_server.
+# Manager 2.38.0 Windows arm64: verified against the installer's language_server.exe.
 # Force hasValidAuth and remove the token-attachment branch.
 #   ldrb w3,[x0,#8] ; tbz w3,#0,skip  ->  mov w3,#1 ; strb w3,[x0,#8]
 # Keep the current ldp x3,x4,[sp,#0x80] ; stp x3,x4,[x0,#0x60] context.
@@ -681,10 +681,15 @@ MANAGER_GATE_ARM64 = Gate(rb"\x03\x20\x40\x39[\x03\x23\x43\x63\x83\xa3\xc3\xe3].
 
 MANAGER_GATE = MultiGate(MANAGER_GATE_X64, MANAGER_GATE_ARM64, desc="hasValidAuth=true")
 
-# Extension 1.7.0 uses agy 1.3.0 --hub: its verified Windows x64 validator
-# has the same cmp/je and token-attachment instructions as Manager 2.19.1.
+# Extension 1.7.0 / agy 1.3.0 Windows x64: cmp byte[rax+8],0 ; je ;
+# mov rdx,[rsp+0x70] ; mov [rax+0x60],rdx. Force the flag and fall through
+# with mov byte[rax+8],1 ; nop*2. Its token slot differs from Manager 2.38.0.
+EXTENSION_GATE_X64 = Gate(rb"\x80\x78\x08\x00\x74.\x48\x8b\x54\x24\x70\x48\x89\x50\x60",
+                          rb"\xc6\x40\x08\x01\x90\x90\x48\x8b\x54\x24\x70\x48\x89\x50\x60",
+                          b"\xc6\x40\x08\x01\x90\x90", desc="hasValidAuth=true", arch="x64")
+
 # ARM64 extension builds require their own verification before enabling them.
-EXTENSION_GATE = MultiGate(MANAGER_GATE_X64, desc="hub hasValidAuth=true")
+EXTENSION_GATE = MultiGate(EXTENSION_GATE_X64, desc="hub hasValidAuth=true")
 
 def extension_default_paths():
     return _dedup_newest([os.path.join(os.path.expanduser("~"), ".gemini", "bin", _bin("agy"))])
