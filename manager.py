@@ -2,7 +2,7 @@
 """Patch Antigravity eligibility gates and manage Windows login profiles."""
 from __future__ import annotations
 import argparse, base64, contextlib, errno, filecmp, functools, glob, hashlib, json, mmap, os, plistlib, re, shutil, sqlite3, struct, subprocess, sys, tempfile, time
-import datetime, math, urllib.error, urllib.parse, urllib.request
+import datetime, math, shlex, urllib.error, urllib.parse, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from xml.parsers.expat import ExpatError
 try:
@@ -13,6 +13,7 @@ except Exception:
 BAK = ".agybak"
 MAC_SIGNATURE_BAK = ".agysignbak"
 MAC_DISABLE_LIBRARY_VALIDATION = "com.apple.security.cs.disable-library-validation"
+HOMEBREW_WRAPPER_STATUS = "Homebrew wrapper"
 TARGETS = ("cli", "manager", "ide", "extension")
 
 # Utilities
@@ -517,8 +518,44 @@ class MultiGate:
             return matches[0]
         raise SignatureNotFound("no architecture gate signature matched (unsupported version?)")
 
+def _is_homebrew_command_wrapper(resolved_path):
+    return os.path.basename(os.path.dirname(resolved_path)) == ".homebrew-command-wrappers"
+
+
+def _cli_binary_path(path):
+    """Read Homebrew's literal exec target without executing its shell wrapper."""
+    if sys.platform != "darwin":
+        return path
+    wrapper = os.path.realpath(path)
+    if not _is_homebrew_command_wrapper(wrapper):
+        return path
+    try:
+        with open(wrapper, encoding="utf-8") as f:
+            source = f.read(16385)
+        lines = source.splitlines()
+        if len(source) > 16384 or len(lines) != 2 or lines[0] not in ("#!/bin/bash", "#!/bin/sh"):
+            return path
+        command = shlex.split(lines[1])
+        while command and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=[A-Za-z0-9_./:-]*", command[0]):
+            command.pop(0)
+        if len(command) != 3 or command[0] != "exec" or command[2] != "$@":
+            return path
+        target = command[1]
+        if not os.path.isabs(target) or any(c in target for c in "$`\\\r\n"):
+            return path
+        target = os.path.realpath(target)
+        # The CLI cask installs its binary beside .homebrew-command-wrappers.
+        if os.path.dirname(target) == os.path.dirname(os.path.dirname(wrapper)) and os.path.isfile(target):
+            return target
+    except (OSError, UnicodeError, ValueError):
+        pass
+    return path
+
+
 def gate_status(path, gate):
     try:
+        if sys.platform == "darwin" and _is_homebrew_command_wrapper(os.path.realpath(path)):
+            return (HOMEBREW_WRAPPER_STATUS, None)
         ranges, arch = executable_info(path)
         with mapped(path) as d:
             return (gate.resolve(d, ranges, arch)[0], None)
@@ -528,6 +565,9 @@ def gate_status(path, gate):
 def gate_patch(path, gate, app, fname):
     if sys.platform == "darwin":
         path = os.path.realpath(path)
+        if _is_homebrew_command_wrapper(path):
+            warn(f"{path} is a Homebrew command wrapper. Binary patching stopped.")
+            return False
     if is_locked(path, app):
         return False
     try:
@@ -2296,9 +2336,9 @@ def _mac_remove_quarantine(entries):
             ok(f"quarantine removed from {os.path.basename(root)} ({count} item(s))")
 
 def resolve(target, override):
-    if override: return override if os.path.exists(override) else None
-    for p in SPEC[target]["find"]():
-        if p and os.path.exists(p): return p
+    for p in ([override] if override else SPEC[target]["find"]()):
+        if p and os.path.exists(p):
+            return _cli_binary_path(p) if target == "cli" else p
     return None
 
 
@@ -2510,8 +2550,9 @@ def scan(overrides):
 
 # Interactive UI
 _STYLE = {"patched": "bold green", "unpatched": "yellow", "unknown": "magenta",
-          "not found": "dim", "error": "bold red"}
-_ICON  = {"patched": "✓", "unpatched": "●", "unknown": "?", "not found": "·", "error": "!"}
+          "not found": "dim", "error": "bold red", HOMEBREW_WRAPPER_STATUS: "yellow"}
+_ICON  = {"patched": "✓", "unpatched": "●", "unknown": "?", "not found": "·", "error": "!",
+          HOMEBREW_WRAPPER_STATUS: "!"}
 
 def _render(console, paths, status):
     from rich.table import Table
@@ -3079,11 +3120,15 @@ def _interactive(console, overrides, macos_disable_library_validation=False):
             path, st = paths[t], status[t]
             if not path:
                 continue
-            if action == "patch" and st == "patched": continue
+            if action == "patch" and st in ("patched", HOMEBREW_WRAPPER_STATUS): continue
             if action == "restore" and st != "patched": continue
             opts.append(questionary.Choice(f"{SPEC[t]['name']}  · {st}", value=t))
         if not opts:
-            console.print(f"[yellow]Nothing to {action}.[/]")
+            if action == "patch" and HOMEBREW_WRAPPER_STATUS in status.values():
+                console.print("[yellow]Cannot locate the executable behind the Homebrew wrapper. "
+                              "Use --path-cli with the real Antigravity CLI binary.[/]")
+            else:
+                console.print(f"[yellow]Nothing to {action}.[/]")
             _tui_ask(console, questionary.press_any_key_to_continue("Enter to continue…", style=qs)); continue
         sel = _tui_ask(console, questionary.checkbox(f"Select app(s) to {action}:", choices=opts, style=qs))
         if not sel:
