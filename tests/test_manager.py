@@ -229,6 +229,34 @@ class ExecutableRangeTests(unittest.TestCase):
             self.assertEqual(manager.gate_status(path, gate)[0], "unpatched")
 
 
+class CliDiscoveryTests(unittest.TestCase):
+    def test_path_selection_precedes_newer_installations_and_preserves_fallbacks(self):
+        for platform in ("posix", "nt"):
+            with self.subTest(platform=platform), tempfile.TemporaryDirectory() as home:
+                name = "agy.exe" if platform == "nt" else "agy"
+                preferred = os.path.join(home, "path", name)
+                older = os.path.join(home, "agy", "bin", name) if platform == "nt" else os.path.join(home, ".local", "bin", name)
+                newer = os.path.join(home, "agy-new", name) if platform == "nt" else os.path.join(home, "bin", name)
+                for timestamp, path in enumerate((preferred, older, newer), start=1):
+                    os.makedirs(os.path.dirname(path), exist_ok=True)
+                    _write(path, b"fixture")
+                    os.utime(path, (timestamp, timestamp))
+                existing = {preferred, older, newer}
+                for entry, expected in ((preferred, [preferred, newer, older]),
+                                        (None, [newer, older]),
+                                        (os.path.join(home, "missing", name), [newer, older])):
+                    with (self.subTest(entry=entry),
+                          mock.patch.object(manager.os, "name", platform),
+                          mock.patch.object(manager.os.path, "expanduser", return_value=home),
+                          mock.patch.object(manager.os.path, "exists", side_effect=lambda p: p in existing),
+                          mock.patch.object(manager, "_roots", return_value=[home]),
+                          mock.patch.object(manager.shutil, "which", return_value=entry),
+                          mock.patch.object(manager.subprocess, "run", side_effect=AssertionError("app executed"))):
+                        self.assertEqual(manager.cli_default_paths(), expected)
+                        self.assertEqual(manager.resolve("cli", None), expected[0])
+                        self.assertEqual(manager.resolve("cli", older), older)
+
+
 class ExtensionTests(unittest.TestCase):
     @staticmethod
     def hub_code():
@@ -686,28 +714,34 @@ class UsageTests(unittest.TestCase):
 
     def test_main_refresh_preserves_menu_and_does_not_repeat_quota_checks(self):
         import sys
-        console, questionary = mock.MagicMock(), mock.MagicMock()
-        questionary.select.return_value.ask.side_effect = ["refresh", "refresh-quotas", "quit"]
-        usage, refreshed = {"cli-manager": {"one": {"checked_at": 1}}}, {"cli-manager": {"one": {"checked_at": 2}}}
-        rendered, clears_at_refresh = [], []
-        def refresh_results():
-            clears_at_refresh.append(console.clear.call_count)
-            return usage if len(clears_at_refresh) == 1 else refreshed
-        with (mock.patch.dict(sys.modules, {"questionary": questionary}),
-              mock.patch.object(manager, "scan", return_value=({}, {})) as scan,
-              mock.patch.object(manager, "_render"),
-              mock.patch.object(manager, "_render_usage", side_effect=lambda _, rows, *args: rendered.append(dict(rows))),
-              mock.patch.object(manager, "_startup_usage", side_effect=refresh_results) as refresh):
-            self.assertEqual(manager._interactive(console, {}), 0)
-        self.assertEqual([rows["one"]["checked_at"] for rows in rendered if rows], [1, 1, 2])
-        self.assertEqual(refresh.call_count, 2)
-        self.assertEqual(scan.call_count, 2)
-        self.assertEqual(clears_at_refresh, [0, 2])
-        self.assertEqual(console.status.call_args_list, [mock.call("Scanning installed apps…"),
-                                                       mock.call("Refreshing account quotas…"),
-                                                       mock.call("Refreshing app status…"),
-                                                       mock.call("Refreshing account quotas…")])
-        questionary.press_any_key_to_continue.assert_not_called()
+        for platform in ("nt", "posix"):
+            with self.subTest(platform=platform):
+                console, questionary = mock.MagicMock(), mock.MagicMock()
+                actions = ["refresh", "refresh-quotas", "quit"] if platform == "nt" else ["refresh", "quit"]
+                questionary.select.return_value.ask.side_effect = actions
+                questionary.Choice.side_effect = lambda title, value: value
+                usage, refreshed = {"cli-manager": {"one": {"checked_at": 1}}}, {"cli-manager": {"one": {"checked_at": 2}}}
+                rendered, clears_at_refresh = [], []
+                def refresh_results():
+                    clears_at_refresh.append(console.clear.call_count)
+                    return usage if len(clears_at_refresh) == 1 else refreshed
+                with (mock.patch.dict(sys.modules, {"questionary": questionary}),
+                      mock.patch.object(manager.os, "name", platform),
+                      mock.patch.object(manager, "scan", return_value=({}, {})) as scan,
+                      mock.patch.object(manager, "_render"),
+                      mock.patch.object(manager, "_render_usage", side_effect=lambda _, rows, *args: rendered.append(dict(rows))),
+                      mock.patch.object(manager, "_startup_usage", side_effect=refresh_results) as refresh):
+                    self.assertEqual(manager._interactive(console, {}), 0)
+                windows = platform == "nt"
+                self.assertEqual([rows["one"]["checked_at"] for rows in rendered if rows], [1, 1, 2] if windows else [])
+                self.assertEqual(refresh.call_count, 2 if windows else 0)
+                self.assertEqual(scan.call_count, 2)
+                self.assertEqual(clears_at_refresh, [0, 2] if windows else [])
+                messages = ["Scanning installed apps…", "Refreshing account quotas…", "Refreshing app status…",
+                            "Refreshing account quotas…"] if windows else ["Scanning installed apps…", "Refreshing app status…"]
+                self.assertEqual(console.status.call_args_list, [mock.call(message) for message in messages])
+                self.assertEqual("refresh-quotas" in questionary.select.call_args.kwargs["choices"], windows)
+                questionary.press_any_key_to_continue.assert_not_called()
 
 class DesktopProfileTests(unittest.TestCase):
     @staticmethod

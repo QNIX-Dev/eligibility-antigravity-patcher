@@ -14,6 +14,7 @@ BAK = ".agybak"
 MAC_SIGNATURE_BAK = ".agysignbak"
 MAC_DISABLE_LIBRARY_VALIDATION = "com.apple.security.cs.disable-library-validation"
 HOMEBREW_WRAPPER_STATUS = "Homebrew wrapper"
+PATCH_STATUS_NOTE = "Patch status reflects local file signatures only; app startup, account access and quotas are not checked."
 TARGETS = ("cli", "manager", "ide", "extension")
 
 # Utilities
@@ -686,7 +687,9 @@ def cli_default_paths():
     cands = []
     w = shutil.which("agy")
     if w:
-        base, ext = os.path.splitext(w); cands.append(base + ext.lower())
+        base, ext = os.path.splitext(w)
+        w = base + ext.lower()
+        cands.append(w)
     if os.name == "nt":
         for root in _roots():
             cands += glob.glob(os.path.join(root, "agy", "bin", "agy.exe"))
@@ -697,7 +700,12 @@ def cli_default_paths():
         cands += [os.path.join(d, "agy") for d in
                   (os.path.join(home, ".local", "bin"), os.path.join(home, "bin"),
                    "/usr/local/bin", "/usr/bin", "/opt/homebrew/bin")]
-    return _dedup_newest(cands)
+    paths = _dedup_newest(cands)
+    if w and os.path.exists(w):
+        # Match the shell's PATH selection even when another installation is newer.
+        key = os.path.normcase(os.path.realpath(w))
+        paths = [w] + [p for p in paths if os.path.normcase(os.path.realpath(p)) != key]
+    return paths
 
 # Manager auth result
 # Manager 2.38.0 Windows x64:
@@ -2505,6 +2513,8 @@ def run(action, targets, overrides, macos_disable_library_validation=False):
         return _mac_run_patch(targets, overrides)
     if sys.platform == "darwin" and action == "restore":
         return _mac_run_restore(targets, overrides)
+    if action == "status":
+        info(PATCH_STATUS_NOTE)
     rc = 0
     for t in targets:
         spec = SPEC[t]; path = resolve(t, overrides.get(t))
@@ -2582,6 +2592,9 @@ def _render(console, paths, status):
         
     console.print(Panel(tbl, title="[bold white]agy-manager[/] · Antigravity environment manager",
                         subtitle="[dim]↑↓ move · enter select · space toggle[/]", border_style="cyan"))
+    console.print(PATCH_STATUS_NOTE, style="dim", markup=False)
+    if os.name != "nt":
+        console.print("Quota monitoring is available on Windows only.", style="dim")
 
 def _render_usage(console, results, label, cur=None):
     from rich.table import Table
@@ -3083,7 +3096,7 @@ def _interactive(console, overrides, macos_disable_library_validation=False):
                             ("highlighted", "fg:#00afff bold"), ("selected", "fg:#00ff87 bold"),
                             ("answer", "fg:#00ff87 bold")])
     paths, status = _tui_run(console, "Scanning installed apps…", scan, overrides)
-    usage = _tui_run(console, "Refreshing account quotas…", _startup_usage)
+    usage = _tui_run(console, "Refreshing account quotas…", _startup_usage) if os.name == "nt" else {}
 
     def refresh_status():
         nonlocal paths, status
@@ -3093,6 +3106,16 @@ def _interactive(console, overrides, macos_disable_library_validation=False):
         refreshed = _startup_usage()
         usage.clear(); usage.update(refreshed)
 
+    choices = [questionary.Choice("Patch app(s)", "patch"),
+               questionary.Choice("Restore app(s) from backup", "restore"),
+               questionary.Choice("Manage accounts", "accounts")]
+    operations = {"refresh": ("Refreshing app status…", refresh_status)}
+    if os.name == "nt":
+        choices.append(questionary.Choice("Refresh quotas", "refresh-quotas"))
+        operations["refresh-quotas"] = ("Refreshing account quotas…", refresh_quotas)
+    choices.extend([questionary.Choice("Refresh status", "refresh"),
+                    questionary.Choice("Quit", "quit")])
+
     while True:
         _clear_tui(console)
         _render(console, paths, status)
@@ -3100,15 +3123,8 @@ def _interactive(console, overrides, macos_disable_library_validation=False):
             _render_usage(console, usage.get(target_type, {}), label)
         for error in usage.get("_errors", []):
             console.print(error, style="yellow", markup=False)
-        action = _tui_ask(console, questionary.select("What do you want to do?", style=qs, qmark="»", choices=[
-            questionary.Choice("Patch app(s)", "patch"),
-            questionary.Choice("Restore app(s) from backup", "restore"),
-            questionary.Choice("Manage accounts", "accounts"),
-            questionary.Choice("Refresh quotas", "refresh-quotas"),
-            questionary.Choice("Refresh status", "refresh"),
-            questionary.Choice("Quit", "quit"),
-        ]), operations={"refresh": ("Refreshing app status…", refresh_status),
-                     "refresh-quotas": ("Refreshing account quotas…", refresh_quotas)})
+        action = _tui_ask(console, questionary.select("What do you want to do?", style=qs, qmark="»", choices=choices),
+                          operations=operations)
         if action in (None, "quit"):
             return 0
         if action in ("refresh", "refresh-quotas"):

@@ -130,7 +130,11 @@ The patcher neutralizes local eligibility checks and directs each client into it
 >
 > On Linux, autodetection scans standard installation prefixes (such as `/opt`, `/usr/share`, `/usr/lib`, `~/.local/share`, `~/.local/bin`, and the launcher directories of `antigravity` and `antigravity-ide` in `PATH`). On macOS, it scans `.app` bundles under `/Applications` and `~/Applications` (the binaries live inside `Contents/Resources/`); after patching, signatures are refreshed from the inside out and the shared bundle is signed only after all selected targets. For `extension`, autodetection scans `~/.gemini/bin/`, ignoring `PATH`. For non-standard locations, specify the executable paths manually via command line options (e.g., `--path-cli` or `--path-extension`). Ensure the applications are closed before patching to prevent file locking issues. Account management and quota tracking (`accounts`) support Windows login snapshots; macOS supports isolated desktop profiles.
 
+> CLI autodetection prioritizes `agy` from `PATH`, even when another installation was modified more recently. Other paths serve as fallbacks; an explicit `--path-cli` takes precedence over autodetection.
+
 > When the CLI is installed through Homebrew, `agy` may be a shell wrapper. The manager reads it without executing it and uses the referenced `antigravity` binary from the same Caskroom version directory. If the wrapper is not recognized or the binary is missing, the wrapper remains blocked: specify the actual binary with `--path-cli`. The manager never patches the wrapper itself.
+
+> The `patched` status only means that a modified signature was recognized in a local file. It does not confirm app startup, account access, or quota retrieval; scanning does not perform those checks.
 
 ---
 
@@ -171,7 +175,7 @@ The quota inspection engine communicates directly with Google's internal quota s
 ### Usage in the Interactive Menu (TUI)
 The interactive TUI runs via `python manager.py` (or `python manager.py menu`) in fullscreen mode with scroll support (**PgUp/PgDn**) and responsive terminal redraws:
 1. **Startup Quota Summary (Windows):** Automatically queries quotas for all saved profiles and active logins, displaying summary tables directly on the dashboard.
-2. **Refresh Quotas (Windows):** The **Refresh quotas** option in the main menu updates quota data across both scopes on demand.
+2. **Refresh Quotas (Windows):** The **Refresh quotas** option in the main menu updates quota data across both scopes on demand. On macOS and Linux, this option is hidden and the dashboard explains that quota monitoring is available on Windows only.
 3. **Account Management (Manage accounts):**
    - **Windows:** choose scope (**CLI + Manager + Extension** or **IDE**) to view quota tables and perform actions (**Check usage / quota**, **Save current login as…**, **Switch to…**, **Rename…**, **Sign out locally**, **Remove…**).
    - **macOS:** list, create, launch, and repair (`repair`) isolated desktop profiles.
