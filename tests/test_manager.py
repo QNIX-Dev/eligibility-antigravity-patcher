@@ -167,9 +167,28 @@ class GateStateTests(unittest.TestCase):
             # c6b97f2ed1745ebca73357ef7299e16f65f03dc36e60a7e1a6c26121e0d6e954.
             (manager.EXTENSION_GATE, manager.MANAGER_GATE_X64, 0,
              "80780800743e488b54247848895060"),
+            # agy 1.5.28 Linux x64 (glibc), CLI gate, match at 0xc81280b, SHA256
+            # ac7c7ffdd49aad6a38cf7c71177782c29d2e8d6d7c7508951ba8674cca3dfb16.
+            (manager.CLI_GATE, manager.CLI_GATE_X64_V1528, 9,
+             "4885c90f84c7010000807908000f85bd0100004889c8e8fa6bfaff"
+             "488b0c2448898c2498000000488b4c240848894c2458b810000000"
+             "488d1d50bdd302b901000000e80eb26cfc48898424f0000000"),
+            # agy 1.5.28 macOS arm64, CLI gate, match at 0x313b978, SHA256
+            # c3d7830aea80434d3be632b5a8a11e47bb3f765856c2aa010bc4f9f775eebac2.
+            (manager.CLI_GATE, manager.CLI_GATE_ARM64_V1528, 8,
+             "e11700b5a00b00b402204039620b00373cd6fe97"
+             "e04b00f9e12b00f9e0037cb261af04d021203291e20340b2"
+             "c59c3b97e07700f9"),
+            # agy 1.5.28 x64 Validate gate (token loaded from [rsp+0x70]), match at 0xbe5a97c.
+            (manager.MANAGER_GATE, manager.MANAGER_GATE_X64_V1528, 0,
+             "80780800743b488b54247048895060"),
+            # Extension agy 1.5.28 Windows arm64 hub backend, match at 0x2ad2318, SHA256
+            # 34c601ae6ee7e6eca0d6ae94090b77b2f12db75e3c6ae5868fda128e5335c774.
+            (manager.EXTENSION_GATE, manager.MANAGER_GATE_ARM64, 0,
+             "03204039a3010036e31348a9031006a9"),
         )
         for multi, gate, offset, hex_source in fixtures:
-            with self.subTest(target=multi.desc, arch=gate.arch):
+            with self.subTest(target=multi.desc, arch=gate.arch, gate=gate.desc):
                 source = bytes.fromhex(hex_source)
                 self.assertEqual(multi.resolve(source, arch=gate.arch), ("unpatched", offset, gate))
                 patched = source[:offset] + gate.fix + source[offset + len(gate.fix):]
