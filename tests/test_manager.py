@@ -51,20 +51,23 @@ def _minimal_pe(code=b"", data=b"", machine=0x8664):
     return bytes(image)
 
 
-def _minimal_elf(machine=0x3E):
+def _minimal_elf(code=b"", machine=0x3E):
     # One executable and one read-only segment.
-    image = bytearray(0x200)
+    code_size = max(0x20, len(code))
+    data_offset = 0x100 + code_size
+    image = bytearray(max(0x200, data_offset + 0x20))
     image[:6] = b"\x7fELF\x02\x01"
     struct.pack_into("<H", image, 18, machine)
     struct.pack_into("<Q", image, 32, 64)
     struct.pack_into("<HH", image, 54, 56, 2)
     struct.pack_into("<II", image, 64, 1, 5)
     struct.pack_into("<Q", image, 72, 0x100)
-    struct.pack_into("<Q", image, 96, 0x20)
+    struct.pack_into("<Q", image, 96, code_size)
     second = 64 + 56
     struct.pack_into("<II", image, second, 1, 4)
-    struct.pack_into("<Q", image, second + 8, 0x120)
+    struct.pack_into("<Q", image, second + 8, data_offset)
     struct.pack_into("<Q", image, second + 32, 0x20)
+    image[0x100:0x100 + len(code)] = code
     return bytes(image)
 
 
@@ -233,6 +236,19 @@ class ExecutableRangeTests(unittest.TestCase):
             _write(path, _minimal_pe(code=b"X64--ARM", machine=0xAA64))
             self.assertEqual(manager.gate_status(path, gate)[0], "unpatched")
 
+    def test_executable_info_reports_scripts_and_unknown_formats_without_macho_error(self):
+        cases = (
+            (b"#!/bin/sh\nexec /usr/lib/antigravity-cli/agy \"$@\"\n", "script wrapper"),
+            (b"plain text file", "unsupported executable format"),
+            (b"", "unsupported executable format"),
+        )
+        for payload, expected in cases:
+            with self.subTest(expected=expected, magic=payload[:4]):
+                with self.assertRaises(ValueError) as cm:
+                    self._info(payload)
+                self.assertIn(expected, str(cm.exception))
+                self.assertNotIn("unsupported Mach-O header", str(cm.exception))
+
 
 class CliDiscoveryTests(unittest.TestCase):
     def test_path_selection_precedes_newer_installations_and_preserves_fallbacks(self):
@@ -260,6 +276,91 @@ class CliDiscoveryTests(unittest.TestCase):
                         self.assertEqual(manager.cli_default_paths(), expected)
                         self.assertEqual(manager.resolve("cli", None), expected[0])
                         self.assertEqual(manager.resolve("cli", older), older)
+
+    def test_linux_shell_wrapper_resolution_and_safe_blocking(self):
+        cli_x64 = bytes.fromhex(
+            "4885c90f84c7010000807908000f85bd0100004889c8e8fa6bfaff"
+            "488b0c2448898c2498000000488b4c240848894c2458"
+        )
+        with (tempfile.TemporaryDirectory() as tmp,
+              mock.patch.object(manager.sys, "platform", "linux"),
+              mock.patch.object(manager.subprocess, "run", side_effect=AssertionError("wrapper executed"))):
+            wrapper = os.path.join(tmp, "bin", "agy")
+            binary = os.path.join(tmp, "lib", "antigravity-cli", "agy")
+            other_script = os.path.join(tmp, "lib", "other.sh")
+            macho = os.path.join(tmp, "lib", "macho")
+            os.makedirs(os.path.dirname(wrapper))
+            os.makedirs(os.path.dirname(binary))
+            original_elf = _minimal_elf(code=cli_x64)
+            _write(binary, original_elf)
+            _write(other_script, b"#!/bin/sh\nexit 0\n")
+            _write(macho, _minimal_macho())
+            shell_binary = binary.replace(os.sep, "/")
+            cli = dict(manager.SPEC["cli"], find=lambda: [wrapper])
+
+            valid_wrappers = (
+                f'#!/bin/sh\nexport AGY_CLI_DISABLE_AUTO_UPDATE=1\nexec {shell_binary} "$@"\n',
+                f'#!/bin/bash\n# distro launcher\n\nAGY_CLI_DISABLE_AUTO_UPDATE="true" exec "{shell_binary}" "$@"\n',
+                f'#!/usr/bin/env sh\nexport A=1 B="two"\nexec "{shell_binary}" "$@"\n',
+            )
+            for script in valid_wrappers:
+                with self.subTest(valid=script.splitlines()[0]):
+                    source = script.encode()
+                    _write(wrapper, source)
+                    with mock.patch.dict(manager.SPEC, {"cli": cli}):
+                        self.assertEqual(manager.resolve("cli", None), os.path.realpath(binary))
+                        self.assertEqual(manager.resolve("cli", wrapper), os.path.realpath(binary))
+                        self.assertEqual(manager.state("cli"), (os.path.realpath(binary), "unpatched"))
+                        with contextlib.redirect_stdout(io.StringIO()):
+                            self.assertEqual(manager.run("patch", ["cli"], {}), 0)
+                            self.assertEqual(manager.state("cli"), (os.path.realpath(binary), "patched"))
+                            self.assertEqual(manager.run("restore", ["cli"], {}), 0)
+                            self.assertEqual(manager.state("cli"), (os.path.realpath(binary), "unpatched"))
+                    with open(wrapper, "rb") as f:
+                        self.assertEqual(f.read(), source)
+                    with open(binary, "rb") as f:
+                        self.assertEqual(f.read(), original_elf)
+
+            blocked_wrappers = (
+                f'#!/bin/sh\nexec "{shell_binary}.missing" "$@"\n',
+                f'#!/bin/sh\nexec "{other_script.replace(os.sep, "/")}" "$@"\n',
+                f'#!/bin/sh\nexec "{macho.replace(os.sep, "/")}" "$@"\n',
+                f'#!/bin/sh\nexec "{wrapper.replace(os.sep, "/")}" "$@"\n',
+                f'#!/bin/sh\nexec "{shell_binary}" "$@"; exit 0\n',
+                f'#!/bin/sh\nexec "{shell_binary}" "$@"\nexit 0\n',
+                '#!/bin/sh\nexec "$(touch sentinel)" "$@"\n',
+                '#!/bin/sh\nexec "$AGY_BINARY" "$@"\n',
+                f'#!/bin/sh\nexport X=$(id)\nexec "{shell_binary}" "$@"\n',
+                '#!/bin/sh\nexit 0\n',
+            )
+            for script in blocked_wrappers:
+                with self.subTest(blocked=script):
+                    source = script.encode()
+                    _write(wrapper, source)
+                    self.assertEqual(manager.resolve("cli", wrapper), wrapper)
+                    self.assertEqual(manager.gate_status(wrapper, manager.CLI_GATE)[0],
+                                     manager.SHELL_WRAPPER_STATUS)
+
+            readonly_source = b"#!/bin/sh\nexit 0\n"
+            _write(wrapper, readonly_source)
+            os.chmod(wrapper, 0o555)
+            try:
+                with (mock.patch.dict(manager.SPEC, {"cli": cli}),
+                      mock.patch.object(manager, "is_locked") as probe,
+                      mock.patch.object(manager, "make_backup") as backup,
+                      contextlib.redirect_stdout(io.StringIO()) as output):
+                    self.assertEqual(manager.state("cli"), (wrapper, manager.SHELL_WRAPPER_STATUS))
+                    self.assertEqual(manager.run("status", ["cli"], {}), 0)
+                    self.assertEqual(manager.run("patch", ["cli"], {}), 1)
+                self.assertIn("status: shell wrapper", output.getvalue())
+                self.assertIn("is a shell wrapper script", output.getvalue())
+                self.assertNotIn("Mach-O", output.getvalue())
+                probe.assert_not_called()
+                backup.assert_not_called()
+                with open(wrapper, "rb") as f:
+                    self.assertEqual(f.read(), readonly_source)
+            finally:
+                os.chmod(wrapper, 0o644)
 
 
 class ExtensionTests(unittest.TestCase):

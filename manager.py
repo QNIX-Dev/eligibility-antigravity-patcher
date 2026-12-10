@@ -14,6 +14,7 @@ BAK = ".agybak"
 MAC_SIGNATURE_BAK = ".agysignbak"
 MAC_DISABLE_LIBRARY_VALIDATION = "com.apple.security.cs.disable-library-validation"
 HOMEBREW_WRAPPER_STATUS = "Homebrew wrapper"
+SHELL_WRAPPER_STATUS = "shell wrapper"
 PATCH_STATUS_NOTE = "Patch status reflects local file signatures only; app startup, account access and quotas are not checked."
 TARGETS = ("cli", "manager", "ide", "extension")
 
@@ -367,8 +368,14 @@ def executable_info(path):
             ranges, arch = _pe_executable_info(f, file_size)
         elif magic == b"\x7fELF":
             ranges, arch = _elf_executable_info(f, file_size)
-        else:
+        elif magic in (b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf",
+                       b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca",
+                       b"\xca\xfe\xba\xbf", b"\xbf\xba\xfe\xca"):
             ranges, arch = _macho_executable_info(f, file_size)
+        elif magic[:2] == b"#!":
+            raise ValueError("file is a script wrapper, not a binary executable")
+        else:
+            raise ValueError("unsupported executable format (expected PE, ELF, or Mach-O)")
     if not ranges:
         raise ValueError("no executable code ranges found")
     return ranges, arch
@@ -519,12 +526,92 @@ class MultiGate:
             return matches[0]
         raise SignatureNotFound("no architecture gate signature matched (unsupported version?)")
 
+_SHELL_ENV_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=[A-Za-z0-9_./:-]*")
+_LINUX_SHEBANGS = (
+    ["/bin/sh"], ["/bin/bash"],
+    ["/usr/bin/sh"], ["/usr/bin/bash"],
+    ["/usr/bin/env", "sh"], ["/usr/bin/env", "bash"],
+)
+
+
 def _is_homebrew_command_wrapper(resolved_path):
     return os.path.basename(os.path.dirname(resolved_path)) == ".homebrew-command-wrappers"
 
 
+def _is_elf_file(path):
+    try:
+        if not os.path.isfile(path):
+            return False
+        with open(path, "rb") as f:
+            return f.read(4) == b"\x7fELF"
+    except OSError:
+        return False
+
+
+def _is_shell_wrapper(resolved_path):
+    try:
+        if not os.path.isfile(resolved_path):
+            return False
+        with open(resolved_path, "rb") as f:
+            return f.read(2) == b"#!"
+    except OSError:
+        return False
+
+
+def _wrapper_status(path):
+    real = os.path.realpath(path)
+    if sys.platform == "darwin" and _is_homebrew_command_wrapper(real):
+        return HOMEBREW_WRAPPER_STATUS
+    if sys.platform.startswith("linux") and _is_shell_wrapper(real):
+        return SHELL_WRAPPER_STATUS
+    return None
+
+
+def _linux_cli_binary_path(path):
+    """Read a static Linux shell launcher's literal ELF exec target without executing it."""
+    wrapper = os.path.realpath(path)
+    if not _is_shell_wrapper(wrapper):
+        return path
+    try:
+        with open(wrapper, encoding="utf-8") as f:
+            source = f.read(16385)
+        lines = source.splitlines()
+        if len(source) > 16384 or len(lines) < 2 or not lines[0].startswith("#!"):
+            return path
+        if lines[0][2:].strip().split() not in _LINUX_SHEBANGS:
+            return path
+        target = None
+        for line in lines[1:]:
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            if target is not None:
+                return path
+            command = shlex.split(stripped)
+            if (command[0] == "export" and len(command) >= 2 and
+                    all(_SHELL_ENV_RE.fullmatch(tok) for tok in command[1:])):
+                continue
+            if len(command) == 1 and _SHELL_ENV_RE.fullmatch(command[0]):
+                continue
+            while command and _SHELL_ENV_RE.fullmatch(command[0]):
+                command.pop(0)
+            if len(command) != 3 or command[0] != "exec" or command[2] != "$@":
+                return path
+            target = command[1]
+        if not target or not os.path.isabs(target) or any(c in target for c in "$`\\\r\n"):
+            return path
+        target = os.path.realpath(target)
+        if target != wrapper and _is_elf_file(target):
+            return target
+    except (OSError, UnicodeError, ValueError):
+        pass
+    return path
+
+
 def _cli_binary_path(path):
-    """Read Homebrew's literal exec target without executing its shell wrapper."""
+    """Read a recognized static shell wrapper's literal exec target without executing it."""
+    if sys.platform.startswith("linux"):
+        return _linux_cli_binary_path(path)
     if sys.platform != "darwin":
         return path
     wrapper = os.path.realpath(path)
@@ -537,7 +624,7 @@ def _cli_binary_path(path):
         if len(source) > 16384 or len(lines) != 2 or lines[0] not in ("#!/bin/bash", "#!/bin/sh"):
             return path
         command = shlex.split(lines[1])
-        while command and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=[A-Za-z0-9_./:-]*", command[0]):
+        while command and _SHELL_ENV_RE.fullmatch(command[0]):
             command.pop(0)
         if len(command) != 3 or command[0] != "exec" or command[2] != "$@":
             return path
@@ -555,8 +642,9 @@ def _cli_binary_path(path):
 
 def gate_status(path, gate):
     try:
-        if sys.platform == "darwin" and _is_homebrew_command_wrapper(os.path.realpath(path)):
-            return (HOMEBREW_WRAPPER_STATUS, None)
+        wrapper_status = _wrapper_status(path)
+        if wrapper_status:
+            return (wrapper_status, None)
         ranges, arch = executable_info(path)
         with mapped(path) as d:
             return (gate.resolve(d, ranges, arch)[0], None)
@@ -566,9 +654,14 @@ def gate_status(path, gate):
 def gate_patch(path, gate, app, fname):
     if sys.platform == "darwin":
         path = os.path.realpath(path)
-        if _is_homebrew_command_wrapper(path):
-            warn(f"{path} is a Homebrew command wrapper. Binary patching stopped.")
-            return False
+    wrapper_status = _wrapper_status(path)
+    if wrapper_status == HOMEBREW_WRAPPER_STATUS:
+        warn(f"{path} is a Homebrew command wrapper. Binary patching stopped.")
+        return False
+    if wrapper_status == SHELL_WRAPPER_STATUS:
+        warn(f"{path} is a shell wrapper script. Binary patching stopped.")
+        info("specify the actual binary with --path-cli (or the matching --path-* option)")
+        return False
     if is_locked(path, app):
         return False
     try:
@@ -697,9 +790,11 @@ def cli_default_paths():
             cands += glob.glob(os.path.join(root, "agy*", "agy.exe"))
     else:
         home = os.path.expanduser("~")
-        cands += [os.path.join(d, "agy") for d in
-                  (os.path.join(home, ".local", "bin"), os.path.join(home, "bin"),
-                   "/usr/local/bin", "/usr/bin", "/opt/homebrew/bin")]
+        dirs = [os.path.join(home, ".local", "bin"), os.path.join(home, "bin"),
+                "/usr/local/bin", "/usr/bin", "/opt/homebrew/bin"]
+        if sys.platform.startswith("linux"):
+            dirs.append("/usr/lib/antigravity-cli")
+        cands += [os.path.join(d, "agy") for d in dirs]
     paths = _dedup_newest(cands)
     if w and os.path.exists(w):
         # Match the shell's PATH selection even when another installation is newer.
@@ -1688,8 +1783,9 @@ def _desktop_profile_sign(app):
                 os.path.join(bundle, os.path.basename(bundle)[:-len(".framework")]))
         mains.add(os.path.realpath(main))
     backend_backup = os.path.join(app, "Contents", "Resources", "bin", "language_server") + BAK
-    for base, _, files in os.walk(app, followlinks=False):
-        for name in files:
+    for base, dirs, files in os.walk(app, followlinks=False):
+        dirs.sort()
+        for name in sorted(files):
             path = os.path.join(base, name)
             if os.path.islink(path) or (name.endswith(BAK) and path != backend_backup) or os.path.realpath(path) in mains:
                 continue
@@ -2564,9 +2660,10 @@ def scan(overrides):
 
 # Interactive UI
 _STYLE = {"patched": "bold green", "unpatched": "yellow", "unknown": "magenta",
-          "not found": "dim", "error": "bold red", HOMEBREW_WRAPPER_STATUS: "yellow"}
+          "not found": "dim", "error": "bold red",
+          HOMEBREW_WRAPPER_STATUS: "yellow", SHELL_WRAPPER_STATUS: "yellow"}
 _ICON  = {"patched": "✓", "unpatched": "●", "unknown": "?", "not found": "·", "error": "!",
-          HOMEBREW_WRAPPER_STATUS: "!"}
+          HOMEBREW_WRAPPER_STATUS: "!", SHELL_WRAPPER_STATUS: "!"}
 
 def _render(console, paths, status):
     from rich.table import Table
@@ -3140,12 +3237,15 @@ def _interactive(console, overrides, macos_disable_library_validation=False):
             path, st = paths[t], status[t]
             if not path:
                 continue
-            if action == "patch" and st in ("patched", HOMEBREW_WRAPPER_STATUS): continue
+            if action == "patch" and st in ("patched", HOMEBREW_WRAPPER_STATUS, SHELL_WRAPPER_STATUS): continue
             if action == "restore" and st != "patched": continue
             opts.append(questionary.Choice(f"{SPEC[t]['name']}  · {st}", value=t))
         if not opts:
             if action == "patch" and HOMEBREW_WRAPPER_STATUS in status.values():
                 console.print("[yellow]Cannot locate the executable behind the Homebrew wrapper. "
+                              "Use --path-cli with the real Antigravity CLI binary.[/]")
+            elif action == "patch" and SHELL_WRAPPER_STATUS in status.values():
+                console.print("[yellow]Cannot locate the executable behind the shell wrapper. "
                               "Use --path-cli with the real Antigravity CLI binary.[/]")
             else:
                 console.print(f"[yellow]Nothing to {action}.[/]")

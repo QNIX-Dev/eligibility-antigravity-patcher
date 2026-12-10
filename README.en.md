@@ -132,7 +132,7 @@ The patcher neutralizes local eligibility checks and directs each client into it
 
 > CLI autodetection prioritizes `agy` from `PATH`, even when another installation was modified more recently. Other paths serve as fallbacks; an explicit `--path-cli` takes precedence over autodetection.
 
-> When the CLI is installed through Homebrew, `agy` may be a shell wrapper. The manager reads it without executing it and uses the referenced `antigravity` binary from the same Caskroom version directory. If the wrapper is not recognized or the binary is missing, the wrapper remains blocked: specify the actual binary with `--path-cli`. The manager never patches the wrapper itself.
+> When the CLI is installed through Homebrew on macOS or as a Linux distribution package (for example, CachyOS), `agy` may be a shell wrapper. The manager reads recognized static wrappers without executing them and resolves the referenced binary (from the same Caskroom version directory on macOS, or an ELF executable on Linux such as `/usr/lib/antigravity-cli/agy`). If a wrapper is not recognized or the binary is missing, the wrapper remains blocked: specify the actual binary with `--path-cli`. The manager never patches the wrapper itself.
 
 > The `patched` status only means that a modified signature was recognized in a local file. It does not confirm app startup, account access, or quota retrieval; scanning does not perform those checks.
 
