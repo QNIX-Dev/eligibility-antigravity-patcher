@@ -658,7 +658,24 @@ CLI_GATE_ARM64 = Gate(
     b"\x22\x00\x80\x52", desc="eligibility screen off (arm64)",
     arch="arm64", accept=_cli_arm64_context)
 
-CLI_GATE = MultiGate(CLI_GATE_X64, CLI_GATE_X64_V1528, CLI_GATE_ARM64, desc="eligibility screen off")
+# agy 1.5.28 arm64 (macOS Apple Silicon): same gate shape as 1.4.0 but the
+# post-call spills changed: str x0,[sp+0x90] ; str x1,[sp+0x50] ;
+# orr x0,xzr,#0x10 ; adrp x1 ; add x1,x1,#imm ; orr x2,xzr,#0x1 ;
+# bl formatter ; str x0,[sp+0xe8]. mov w2,#1 keeps tbnz selecting the
+# eligible branch, exactly as in the 1.4.0 arm64 patch.
+CLI_GATE_ARM64_V1528 = Gate(
+    rb"\x02\x20\x40\x39[\x02\x22\x42\x62\x82\xa2\xc2\xe2].[\x00-\x07]\x37"
+    rb"...[\x94-\x97]\xe0\x4b\x00\xf9\xe1\x2b\x00\xf9\xe0\x03\x7c\xb2"
+    rb"....\x21..\x91\xe2\x03\x40\xb2"
+    rb"...[\x94-\x97]\xe0\x77\x00\xf9",
+    rb"\x22\x00\x80\x52[\x02\x22\x42\x62\x82\xa2\xc2\xe2].[\x00-\x07]\x37"
+    rb"...[\x94-\x97]\xe0\x4b\x00\xf9\xe1\x2b\x00\xf9\xe0\x03\x7c\xb2"
+    rb"....\x21..\x91\xe2\x03\x40\xb2"
+    rb"...[\x94-\x97]\xe0\x77\x00\xf9",
+    b"\x22\x00\x80\x52", desc="eligibility screen off (arm64, 1.5.28)",
+    arch="arm64", accept=_cli_arm64_context)
+
+CLI_GATE = MultiGate(CLI_GATE_X64, CLI_GATE_X64_V1528, CLI_GATE_ARM64, CLI_GATE_ARM64_V1528, desc="eligibility screen off")
 
 
 def cli_default_paths():
