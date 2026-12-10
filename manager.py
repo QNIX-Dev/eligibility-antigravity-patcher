@@ -620,6 +620,25 @@ CLI_GATE_X64 = Gate(
     rb"\x48\x89\x9c\x24\xe8\x00\x00\x00\x48\x89\x8c\x24\xf0\x00\x00\x00",
     b"\x48\x85\xc9\x90", offset=9, desc="eligibility screen off (x64)", arch="x64")
 
+# agy 1.5.28 Linux x64: the gate moved into handleAuthResult.func1. Same shape as
+# 1.4.0 but the post-call spills changed: mov rax,rcx ; call IneligibilityFromResult ;
+# mov (rsp),rcx ; mov [rsp+0x98],rcx ; mov 0x8(rsp),rcx ; mov [rsp+0x58],rcx ;
+# mov eax,0x10 ; lea rbx,[...] ; mov ecx,1 ; call ; mov [rsp+0xf0],rax.
+# Same trick: repeating test rcx,rcx keeps ZF=0, so the jne after it always selects
+# the eligible path without touching the formatter.
+CLI_GATE_X64_V1528 = Gate(
+    rb"\x48\x85\xc9\x0f\x84....\x80\x79\x08\x00\x0f\x85....\x48\x89\xc8"
+    rb"\xe8....\x48\x8b\x0c\x24\x48\x89\x8c\x24\x98\x00\x00\x00"
+    rb"\x48\x8b\x4c\x24\x08\x48\x89\x4c\x24\x58\xb8\x10\x00\x00\x00"
+    rb"\x48\x8d\x1d....\xb9\x01\x00\x00\x00\xe8...."
+    rb"\x48\x89\x84\x24\xf0\x00\x00\x00",
+    rb"\x48\x85\xc9\x0f\x84....\x48\x85\xc9\x90\x0f\x85....\x48\x89\xc8"
+    rb"\xe8....\x48\x8b\x0c\x24\x48\x89\x8c\x24\x98\x00\x00\x00"
+    rb"\x48\x8b\x4c\x24\x08\x48\x89\x4c\x24\x58\xb8\x10\x00\x00\x00"
+    rb"\x48\x8d\x1d....\xb9\x01\x00\x00\x00\xe8...."
+    rb"\x48\x89\x84\x24\xf0\x00\x00\x00",
+    b"\x48\x85\xc9\x90", offset=9, desc="eligibility screen off (x64, 1.5.28)", arch="x64")
+
 def _cli_arm64_context(data, match, start, end):
     off = match.start()
     if off - 8 < start:
@@ -639,7 +658,7 @@ CLI_GATE_ARM64 = Gate(
     b"\x22\x00\x80\x52", desc="eligibility screen off (arm64)",
     arch="arm64", accept=_cli_arm64_context)
 
-CLI_GATE = MultiGate(CLI_GATE_X64, CLI_GATE_ARM64, desc="eligibility screen off")
+CLI_GATE = MultiGate(CLI_GATE_X64, CLI_GATE_X64_V1528, CLI_GATE_ARM64, desc="eligibility screen off")
 
 
 def cli_default_paths():
