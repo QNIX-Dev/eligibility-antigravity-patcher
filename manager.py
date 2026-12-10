@@ -704,6 +704,14 @@ MANAGER_GATE_X64 = Gate(rb"\x80\x78\x08\x00\x74.\x48\x8b\x54\x24\x78\x48\x89\x50
                         rb"\xc6\x40\x08\x01\x90\x90\x48\x8b\x54\x24\x78\x48\x89\x50\x60",
                         b"\xc6\x40\x08\x01\x90\x90", desc="hasValidAuth=true", arch="x64")
 
+# agy 1.5.28 x64 (Linux glibc/musl, macOS, Windows): the Validate gate now loads
+# the token from [rsp+0x70] instead of [rsp+0x78]; identical cmpb/je prologue and
+# fix. Verified unique (exactly one hit) on all four x64 platform builds.
+MANAGER_GATE_X64_V1528 = Gate(rb"\x80\x78\x08\x00\x74.\x48\x8b\x54\x24\x70\x48\x89\x50\x60",
+                              rb"\xc6\x40\x08\x01\x90\x90\x48\x8b\x54\x24\x70\x48\x89\x50\x60",
+                              b"\xc6\x40\x08\x01\x90\x90", desc="hasValidAuth=true (x64, 1.5.28)",
+                              arch="x64")
+
 # Manager 2.38.0 Windows arm64: verified against the installer's language_server.exe.
 # Force hasValidAuth and remove the token-attachment branch.
 #   ldrb w3,[x0,#8] ; tbz w3,#0,skip  ->  mov w3,#1 ; strb w3,[x0,#8]
@@ -716,11 +724,15 @@ MANAGER_GATE_ARM64 = Gate(rb"\x03\x20\x40\x39[\x03\x23\x43\x63\x83\xa3\xc3\xe3].
                           b"\x23\x00\x80\x52\x03\x20\x00\x39", desc="hasValidAuth=true (arm64)",
                           arch="arm64")
 
-MANAGER_GATE = MultiGate(MANAGER_GATE_X64, MANAGER_GATE_ARM64, desc="hasValidAuth=true")
+MANAGER_GATE = MultiGate(MANAGER_GATE_X64, MANAGER_GATE_X64_V1528, MANAGER_GATE_ARM64,
+                         desc="hasValidAuth=true")
 
-# Extension reuses the verified Manager x64 gate.
-# ARM64 extension builds require their own verification before enabling them.
-EXTENSION_GATE = MultiGate(MANAGER_GATE_X64, desc="hub hasValidAuth=true")
+# Extension reuses the verified Manager gates: x64 for Windows x64, Linux x64
+# and Intel macOS hub builds; arm64 for Windows ARM64, Linux arm64 and macOS
+# Apple Silicon (MANAGER_GATE_ARM64 verified on the real arm64 agy hub binary).
+# agy 1.5.28 moved the Validate token load from [rsp+0x78] to [rsp+0x70].
+EXTENSION_GATE = MultiGate(MANAGER_GATE_X64, MANAGER_GATE_X64_V1528, MANAGER_GATE_ARM64,
+                           desc="hub hasValidAuth=true")
 
 def extension_default_paths():
     return _dedup_newest([os.path.join(os.path.expanduser("~"), ".gemini", "bin", _bin("agy"))])
@@ -1668,7 +1680,7 @@ def _desktop_profile_sign(app):
         mains.add(os.path.realpath(main))
     backend_backup = os.path.join(app, "Contents", "Resources", "bin", "language_server") + BAK
     for base, _, files in os.walk(app, followlinks=False):
-        for name in files:
+        for name in sorted(files):
             path = os.path.join(base, name)
             if os.path.islink(path) or (name.endswith(BAK) and path != backend_backup) or os.path.realpath(path) in mains:
                 continue
