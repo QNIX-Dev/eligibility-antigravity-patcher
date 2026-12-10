@@ -2,7 +2,7 @@
 """Patch Antigravity eligibility gates and manage Windows login profiles."""
 from __future__ import annotations
 import argparse, base64, contextlib, errno, filecmp, functools, glob, hashlib, json, mmap, os, plistlib, re, shutil, sqlite3, struct, subprocess, sys, tempfile, time
-import datetime, math, urllib.error, urllib.parse, urllib.request
+import datetime, math, shlex, urllib.error, urllib.parse, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from xml.parsers.expat import ExpatError
 try:
@@ -13,6 +13,8 @@ except Exception:
 BAK = ".agybak"
 MAC_SIGNATURE_BAK = ".agysignbak"
 MAC_DISABLE_LIBRARY_VALIDATION = "com.apple.security.cs.disable-library-validation"
+HOMEBREW_WRAPPER_STATUS = "Homebrew wrapper"
+PATCH_STATUS_NOTE = "Patch status reflects local file signatures only; app startup, account access and quotas are not checked."
 TARGETS = ("cli", "manager", "ide", "extension")
 
 # Utilities
@@ -517,8 +519,44 @@ class MultiGate:
             return matches[0]
         raise SignatureNotFound("no architecture gate signature matched (unsupported version?)")
 
+def _is_homebrew_command_wrapper(resolved_path):
+    return os.path.basename(os.path.dirname(resolved_path)) == ".homebrew-command-wrappers"
+
+
+def _cli_binary_path(path):
+    """Read Homebrew's literal exec target without executing its shell wrapper."""
+    if sys.platform != "darwin":
+        return path
+    wrapper = os.path.realpath(path)
+    if not _is_homebrew_command_wrapper(wrapper):
+        return path
+    try:
+        with open(wrapper, encoding="utf-8") as f:
+            source = f.read(16385)
+        lines = source.splitlines()
+        if len(source) > 16384 or len(lines) != 2 or lines[0] not in ("#!/bin/bash", "#!/bin/sh"):
+            return path
+        command = shlex.split(lines[1])
+        while command and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=[A-Za-z0-9_./:-]*", command[0]):
+            command.pop(0)
+        if len(command) != 3 or command[0] != "exec" or command[2] != "$@":
+            return path
+        target = command[1]
+        if not os.path.isabs(target) or any(c in target for c in "$`\\\r\n"):
+            return path
+        target = os.path.realpath(target)
+        # The CLI cask installs its binary beside .homebrew-command-wrappers.
+        if os.path.dirname(target) == os.path.dirname(os.path.dirname(wrapper)) and os.path.isfile(target):
+            return target
+    except (OSError, UnicodeError, ValueError):
+        pass
+    return path
+
+
 def gate_status(path, gate):
     try:
+        if sys.platform == "darwin" and _is_homebrew_command_wrapper(os.path.realpath(path)):
+            return (HOMEBREW_WRAPPER_STATUS, None)
         ranges, arch = executable_info(path)
         with mapped(path) as d:
             return (gate.resolve(d, ranges, arch)[0], None)
@@ -528,6 +566,9 @@ def gate_status(path, gate):
 def gate_patch(path, gate, app, fname):
     if sys.platform == "darwin":
         path = os.path.realpath(path)
+        if _is_homebrew_command_wrapper(path):
+            warn(f"{path} is a Homebrew command wrapper. Binary patching stopped.")
+            return False
     if is_locked(path, app):
         return False
     try:
@@ -646,7 +687,9 @@ def cli_default_paths():
     cands = []
     w = shutil.which("agy")
     if w:
-        base, ext = os.path.splitext(w); cands.append(base + ext.lower())
+        base, ext = os.path.splitext(w)
+        w = base + ext.lower()
+        cands.append(w)
     if os.name == "nt":
         for root in _roots():
             cands += glob.glob(os.path.join(root, "agy", "bin", "agy.exe"))
@@ -657,7 +700,12 @@ def cli_default_paths():
         cands += [os.path.join(d, "agy") for d in
                   (os.path.join(home, ".local", "bin"), os.path.join(home, "bin"),
                    "/usr/local/bin", "/usr/bin", "/opt/homebrew/bin")]
-    return _dedup_newest(cands)
+    paths = _dedup_newest(cands)
+    if w and os.path.exists(w):
+        # Match the shell's PATH selection even when another installation is newer.
+        key = os.path.normcase(os.path.realpath(w))
+        paths = [w] + [p for p in paths if os.path.normcase(os.path.realpath(p)) != key]
+    return paths
 
 # Manager auth result
 # Manager 2.38.0 Windows x64:
@@ -2300,9 +2348,9 @@ def _mac_remove_quarantine(entries):
             ok(f"quarantine removed from {os.path.basename(root)} ({count} item(s))")
 
 def resolve(target, override):
-    if override: return override if os.path.exists(override) else None
-    for p in SPEC[target]["find"]():
-        if p and os.path.exists(p): return p
+    for p in ([override] if override else SPEC[target]["find"]()):
+        if p and os.path.exists(p):
+            return _cli_binary_path(p) if target == "cli" else p
     return None
 
 
@@ -2467,6 +2515,8 @@ def run(action, targets, overrides, macos_disable_library_validation=False):
         return _mac_run_patch(targets, overrides)
     if sys.platform == "darwin" and action == "restore":
         return _mac_run_restore(targets, overrides)
+    if action == "status":
+        info(PATCH_STATUS_NOTE)
     rc = 0
     for t in targets:
         spec = SPEC[t]; path = resolve(t, overrides.get(t))
@@ -2514,8 +2564,9 @@ def scan(overrides):
 
 # Interactive UI
 _STYLE = {"patched": "bold green", "unpatched": "yellow", "unknown": "magenta",
-          "not found": "dim", "error": "bold red"}
-_ICON  = {"patched": "✓", "unpatched": "●", "unknown": "?", "not found": "·", "error": "!"}
+          "not found": "dim", "error": "bold red", HOMEBREW_WRAPPER_STATUS: "yellow"}
+_ICON  = {"patched": "✓", "unpatched": "●", "unknown": "?", "not found": "·", "error": "!",
+          HOMEBREW_WRAPPER_STATUS: "!"}
 
 def _render(console, paths, status):
     from rich.table import Table
@@ -2543,6 +2594,9 @@ def _render(console, paths, status):
         
     console.print(Panel(tbl, title="[bold white]agy-manager[/] · Antigravity environment manager",
                         subtitle="[dim]↑↓ move · enter select · space toggle[/]", border_style="cyan"))
+    console.print(PATCH_STATUS_NOTE, style="dim", markup=False)
+    if os.name != "nt":
+        console.print("Quota monitoring is available on Windows only.", style="dim")
 
 def _render_usage(console, results, label, cur=None):
     from rich.table import Table
@@ -3044,7 +3098,7 @@ def _interactive(console, overrides, macos_disable_library_validation=False):
                             ("highlighted", "fg:#00afff bold"), ("selected", "fg:#00ff87 bold"),
                             ("answer", "fg:#00ff87 bold")])
     paths, status = _tui_run(console, "Scanning installed apps…", scan, overrides)
-    usage = _tui_run(console, "Refreshing account quotas…", _startup_usage)
+    usage = _tui_run(console, "Refreshing account quotas…", _startup_usage) if os.name == "nt" else {}
 
     def refresh_status():
         nonlocal paths, status
@@ -3054,6 +3108,16 @@ def _interactive(console, overrides, macos_disable_library_validation=False):
         refreshed = _startup_usage()
         usage.clear(); usage.update(refreshed)
 
+    choices = [questionary.Choice("Patch app(s)", "patch"),
+               questionary.Choice("Restore app(s) from backup", "restore"),
+               questionary.Choice("Manage accounts", "accounts")]
+    operations = {"refresh": ("Refreshing app status…", refresh_status)}
+    if os.name == "nt":
+        choices.append(questionary.Choice("Refresh quotas", "refresh-quotas"))
+        operations["refresh-quotas"] = ("Refreshing account quotas…", refresh_quotas)
+    choices.extend([questionary.Choice("Refresh status", "refresh"),
+                    questionary.Choice("Quit", "quit")])
+
     while True:
         _clear_tui(console)
         _render(console, paths, status)
@@ -3061,15 +3125,8 @@ def _interactive(console, overrides, macos_disable_library_validation=False):
             _render_usage(console, usage.get(target_type, {}), label)
         for error in usage.get("_errors", []):
             console.print(error, style="yellow", markup=False)
-        action = _tui_ask(console, questionary.select("What do you want to do?", style=qs, qmark="»", choices=[
-            questionary.Choice("Patch app(s)", "patch"),
-            questionary.Choice("Restore app(s) from backup", "restore"),
-            questionary.Choice("Manage accounts", "accounts"),
-            questionary.Choice("Refresh quotas", "refresh-quotas"),
-            questionary.Choice("Refresh status", "refresh"),
-            questionary.Choice("Quit", "quit"),
-        ]), operations={"refresh": ("Refreshing app status…", refresh_status),
-                     "refresh-quotas": ("Refreshing account quotas…", refresh_quotas)})
+        action = _tui_ask(console, questionary.select("What do you want to do?", style=qs, qmark="»", choices=choices),
+                          operations=operations)
         if action in (None, "quit"):
             return 0
         if action in ("refresh", "refresh-quotas"):
@@ -3083,11 +3140,15 @@ def _interactive(console, overrides, macos_disable_library_validation=False):
             path, st = paths[t], status[t]
             if not path:
                 continue
-            if action == "patch" and st == "patched": continue
+            if action == "patch" and st in ("patched", HOMEBREW_WRAPPER_STATUS): continue
             if action == "restore" and st != "patched": continue
             opts.append(questionary.Choice(f"{SPEC[t]['name']}  · {st}", value=t))
         if not opts:
-            console.print(f"[yellow]Nothing to {action}.[/]")
+            if action == "patch" and HOMEBREW_WRAPPER_STATUS in status.values():
+                console.print("[yellow]Cannot locate the executable behind the Homebrew wrapper. "
+                              "Use --path-cli with the real Antigravity CLI binary.[/]")
+            else:
+                console.print(f"[yellow]Nothing to {action}.[/]")
             _tui_ask(console, questionary.press_any_key_to_continue("Enter to continue…", style=qs)); continue
         sel = _tui_ask(console, questionary.checkbox(f"Select app(s) to {action}:", choices=opts, style=qs))
         if not sel:

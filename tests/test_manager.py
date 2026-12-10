@@ -234,6 +234,34 @@ class ExecutableRangeTests(unittest.TestCase):
             self.assertEqual(manager.gate_status(path, gate)[0], "unpatched")
 
 
+class CliDiscoveryTests(unittest.TestCase):
+    def test_path_selection_precedes_newer_installations_and_preserves_fallbacks(self):
+        for platform in ("posix", "nt"):
+            with self.subTest(platform=platform), tempfile.TemporaryDirectory() as home:
+                name = "agy.exe" if platform == "nt" else "agy"
+                preferred = os.path.join(home, "path", name)
+                older = os.path.join(home, "agy", "bin", name) if platform == "nt" else os.path.join(home, ".local", "bin", name)
+                newer = os.path.join(home, "agy-new", name) if platform == "nt" else os.path.join(home, "bin", name)
+                for timestamp, path in enumerate((preferred, older, newer), start=1):
+                    os.makedirs(os.path.dirname(path), exist_ok=True)
+                    _write(path, b"fixture")
+                    os.utime(path, (timestamp, timestamp))
+                existing = {preferred, older, newer}
+                for entry, expected in ((preferred, [preferred, newer, older]),
+                                        (None, [newer, older]),
+                                        (os.path.join(home, "missing", name), [newer, older])):
+                    with (self.subTest(entry=entry),
+                          mock.patch.object(manager.os, "name", platform),
+                          mock.patch.object(manager.os.path, "expanduser", return_value=home),
+                          mock.patch.object(manager.os.path, "exists", side_effect=lambda p: p in existing),
+                          mock.patch.object(manager, "_roots", return_value=[home]),
+                          mock.patch.object(manager.shutil, "which", return_value=entry),
+                          mock.patch.object(manager.subprocess, "run", side_effect=AssertionError("app executed"))):
+                        self.assertEqual(manager.cli_default_paths(), expected)
+                        self.assertEqual(manager.resolve("cli", None), expected[0])
+                        self.assertEqual(manager.resolve("cli", older), older)
+
+
 class ExtensionTests(unittest.TestCase):
     @staticmethod
     def hub_code(arch="x64"):
@@ -714,28 +742,34 @@ class UsageTests(unittest.TestCase):
 
     def test_main_refresh_preserves_menu_and_does_not_repeat_quota_checks(self):
         import sys
-        console, questionary = mock.MagicMock(), mock.MagicMock()
-        questionary.select.return_value.ask.side_effect = ["refresh", "refresh-quotas", "quit"]
-        usage, refreshed = {"cli-manager": {"one": {"checked_at": 1}}}, {"cli-manager": {"one": {"checked_at": 2}}}
-        rendered, clears_at_refresh = [], []
-        def refresh_results():
-            clears_at_refresh.append(console.clear.call_count)
-            return usage if len(clears_at_refresh) == 1 else refreshed
-        with (mock.patch.dict(sys.modules, {"questionary": questionary}),
-              mock.patch.object(manager, "scan", return_value=({}, {})) as scan,
-              mock.patch.object(manager, "_render"),
-              mock.patch.object(manager, "_render_usage", side_effect=lambda _, rows, *args: rendered.append(dict(rows))),
-              mock.patch.object(manager, "_startup_usage", side_effect=refresh_results) as refresh):
-            self.assertEqual(manager._interactive(console, {}), 0)
-        self.assertEqual([rows["one"]["checked_at"] for rows in rendered if rows], [1, 1, 2])
-        self.assertEqual(refresh.call_count, 2)
-        self.assertEqual(scan.call_count, 2)
-        self.assertEqual(clears_at_refresh, [0, 2])
-        self.assertEqual(console.status.call_args_list, [mock.call("Scanning installed apps…"),
-                                                       mock.call("Refreshing account quotas…"),
-                                                       mock.call("Refreshing app status…"),
-                                                       mock.call("Refreshing account quotas…")])
-        questionary.press_any_key_to_continue.assert_not_called()
+        for platform in ("nt", "posix"):
+            with self.subTest(platform=platform):
+                console, questionary = mock.MagicMock(), mock.MagicMock()
+                actions = ["refresh", "refresh-quotas", "quit"] if platform == "nt" else ["refresh", "quit"]
+                questionary.select.return_value.ask.side_effect = actions
+                questionary.Choice.side_effect = lambda title, value: value
+                usage, refreshed = {"cli-manager": {"one": {"checked_at": 1}}}, {"cli-manager": {"one": {"checked_at": 2}}}
+                rendered, clears_at_refresh = [], []
+                def refresh_results():
+                    clears_at_refresh.append(console.clear.call_count)
+                    return usage if len(clears_at_refresh) == 1 else refreshed
+                with (mock.patch.dict(sys.modules, {"questionary": questionary}),
+                      mock.patch.object(manager.os, "name", platform),
+                      mock.patch.object(manager, "scan", return_value=({}, {})) as scan,
+                      mock.patch.object(manager, "_render"),
+                      mock.patch.object(manager, "_render_usage", side_effect=lambda _, rows, *args: rendered.append(dict(rows))),
+                      mock.patch.object(manager, "_startup_usage", side_effect=refresh_results) as refresh):
+                    self.assertEqual(manager._interactive(console, {}), 0)
+                windows = platform == "nt"
+                self.assertEqual([rows["one"]["checked_at"] for rows in rendered if rows], [1, 1, 2] if windows else [])
+                self.assertEqual(refresh.call_count, 2 if windows else 0)
+                self.assertEqual(scan.call_count, 2)
+                self.assertEqual(clears_at_refresh, [0, 2] if windows else [])
+                messages = ["Scanning installed apps…", "Refreshing account quotas…", "Refreshing app status…",
+                            "Refreshing account quotas…"] if windows else ["Scanning installed apps…", "Refreshing app status…"]
+                self.assertEqual(console.status.call_args_list, [mock.call(message) for message in messages])
+                self.assertEqual("refresh-quotas" in questionary.select.call_args.kwargs["choices"], windows)
+                questionary.press_any_key_to_continue.assert_not_called()
 
 class DesktopProfileTests(unittest.TestCase):
     @staticmethod
@@ -1396,6 +1430,87 @@ class TransactionTests(unittest.TestCase):
 
 
 class MacCodeSigningTests(unittest.TestCase):
+    def test_homebrew_cli_resolves_literal_binary_without_running_wrapper(self):
+        with (tempfile.TemporaryDirectory(prefix="agy brew ") as tmp,
+              mock.patch.object(manager.sys, "platform", "darwin"),
+              mock.patch.object(manager.subprocess, "run", side_effect=AssertionError("wrapper executed"))):
+            wrapper = os.path.join(tmp, ".homebrew-command-wrappers", "agy")
+            binary = os.path.join(tmp, "antigravity")
+            os.makedirs(os.path.dirname(wrapper))
+            _write(binary, _minimal_macho())
+            entry = os.path.join(tmp, "agy")
+            if not _try_symlink(wrapper, entry):
+                entry = wrapper
+            cli = dict(manager.SPEC["cli"], find=lambda: [entry])
+            shell_binary = binary.replace(os.sep, "/")
+            for prefix in ('AGY_CLI_DISABLE_AUTO_UPDATE="true" ', ""):
+                with self.subTest(prefix=prefix):
+                    source = f'#!/bin/bash\n{prefix}exec "{shell_binary}"  "$@"\n'.encode()
+                    _write(wrapper, source)
+                    with mock.patch.dict(manager.SPEC, {"cli": cli}):
+                        self.assertEqual(manager.state("cli"), (os.path.realpath(binary), "unknown"))
+                        self.assertEqual(manager.resolve("cli", entry), os.path.realpath(binary))
+                    with open(wrapper, "rb") as f:
+                        self.assertEqual(f.read(), source)
+                    with open(binary, "rb") as f:
+                        self.assertEqual(f.read(), _minimal_macho())
+            with mock.patch.object(manager.sys, "platform", "linux"):
+                self.assertEqual(manager.resolve("cli", entry), entry)
+
+    def test_homebrew_cli_leaves_unresolved_or_dynamic_wrappers_blocked(self):
+        with (tempfile.TemporaryDirectory() as tmp,
+              mock.patch.object(manager.sys, "platform", "darwin"),
+              mock.patch.object(manager.subprocess, "run", side_effect=AssertionError("wrapper executed"))):
+            wrapper = os.path.join(tmp, ".homebrew-command-wrappers", "agy")
+            binary = os.path.join(tmp, "antigravity")
+            os.makedirs(os.path.dirname(wrapper))
+            _write(binary, _minimal_macho())
+            outside = os.path.join(tmp, "outside", "antigravity")
+            os.makedirs(os.path.dirname(outside))
+            _write(outside, _minimal_macho())
+            for command in (f'exec "{binary}.missing" "$@"',
+                            f'exec "{outside}" "$@"',
+                            f'exec "{binary}" "$@"; exit 0',
+                            f'exec "{binary}" "$@"\nexit 0',
+                            'exec "$(touch sentinel)" "$@"',
+                            'exec "$AGY_BINARY" "$@"',
+                            'exec "unterminated',
+                            'exit 0'):
+                with self.subTest(command=command):
+                    _write(wrapper, f"#!/bin/bash\n{command}\n".encode())
+                    self.assertEqual(manager.resolve("cli", wrapper), wrapper)
+                    self.assertEqual(manager.gate_status(wrapper, manager.CLI_GATE)[0],
+                                     manager.HOMEBREW_WRAPPER_STATUS)
+
+    def test_macos_patch_rejects_homebrew_command_wrapper_before_write_probe(self):
+        with (tempfile.TemporaryDirectory() as tmp,
+              mock.patch.object(manager.sys, "platform", "darwin"),
+              mock.patch.object(manager, "is_locked") as probe,
+              mock.patch.object(manager, "make_backup") as backup,
+              mock.patch.object(manager, "_mac_sign_transaction") as sign,
+              contextlib.redirect_stdout(io.StringIO()) as output):
+            wrapper = os.path.join(tmp, ".homebrew-command-wrappers", "agy")
+            original = b"#!/bin/bash\nexit 0\n"
+            os.makedirs(os.path.dirname(wrapper))
+            _write(wrapper, original)
+            os.chmod(wrapper, 0o555)
+            entry = os.path.join(tmp, "agy")
+            if not _try_symlink(wrapper, entry):
+                entry = wrapper
+            cli = dict(manager.SPEC["cli"], find=lambda: [entry])
+            with mock.patch.dict(manager.SPEC, {"cli": cli}):
+                self.assertEqual(manager.state("cli"), (entry, "Homebrew wrapper"))
+                self.assertEqual(manager.run("status", ["cli"], {}), 0)
+                self.assertEqual(manager.run("patch", ["cli"], {}), 1)
+
+            self.assertIn("status: Homebrew wrapper", output.getvalue())
+            self.assertIn("is a Homebrew command wrapper", output.getvalue())
+            probe.assert_not_called()
+            backup.assert_not_called()
+            sign.assert_not_called()
+            with open(wrapper, "rb") as f:
+                self.assertEqual(f.read(), original)
+
     def test_electron_preflight_failures_leave_app_untouched(self):
         for failure in ("conflict", "entitlements", "entitlement_type", "flags", "team", "read"):
             with self.subTest(failure=failure), tempfile.TemporaryDirectory() as tmp:
