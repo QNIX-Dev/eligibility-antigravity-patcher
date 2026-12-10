@@ -956,6 +956,16 @@ class AccountAndUsageTests(unittest.TestCase):
         return base64.b64encode(b"\x00" + b"\x00".join(encoded) + b"\x00").decode()
 
     @staticmethod
+    def _aicode_summary():
+        return {"quotaSummary": {"groups": [
+            {"displayName": "Gemini Models", "buckets": [
+                {"bucketId": "gemini-weekly", "refreshWindowLabel": "weekly", "remainingFraction": .9, "resetTime": "2026-10-08T20:42:48Z"},
+                {"bucketId": "gemini-5h", "refreshWindowLabel": "5h", "remainingFraction": .75, "resetTime": "2026-10-05T14:39:31Z"}]},
+            {"displayName": "Claude and GPT models", "buckets": [
+                {"bucketId": "3p-weekly", "refreshWindowLabel": "weekly", "remainingFraction": 1, "resetTime": "2026-10-12T10:54:57Z"},
+                {"bucketId": "3p-5h", "refreshWindowLabel": "5h", "remainingFraction": 0, "resetTime": "2026-10-05T15:54:57Z"}]}]}}
+
+    @staticmethod
     def _summary():
         return {"groups": [
             {"displayName": "Gemini Models", "buckets": [
@@ -993,7 +1003,7 @@ class AccountAndUsageTests(unittest.TestCase):
             self._ide_oauth(b"a:1//fixture-refresh-token_one\xff", b"b:1//fixture-refresh-token_two\xff")))
 
     def test_quota_schema_deduplication_and_platform_guard(self):
-        for resp in (self._summary(), {"response": self._summary()}):
+        for resp in (self._aicode_summary(), self._summary(), {"response": self._summary()}):
             groups = manager._parse_usage(resp)
             self.assertEqual([g["windows"][w]["fraction"] for g in groups for w in ("5h", "weekly")], [.75, .9, 0, 1])
         for bad_val in (None, True, "0.5", float("nan"), -.1, 1.1):
@@ -1052,6 +1062,7 @@ class AccountAndUsageTests(unittest.TestCase):
             self.assertEqual(manager._usage_post(manager._USAGE_URL, {}, "fixture-access"), {"groups": []})
             req = opener.open.call_args.args[0]
             self.assertEqual((req.get_method(), req.get_header("Authorization")), ("POST", "Bearer fixture-access"))
+            self.assertIn("aidev_client", req.get_header("User-agent"))
             self.assertIsInstance(build.call_args.args[0], manager._UsageNoRedirect)
         self.assertIsNone(manager._UsageNoRedirect().redirect_request(None, None, 302, "", {}, "https://example.com"))
 

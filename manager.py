@@ -1781,11 +1781,13 @@ def acct_logout(target_type: str) -> int:
 # Quota & Usage Client
 # =============================================================================
 
-# CLI 1.2.16/1.2.17 and Manager 2.19.1: CodeAssistClient.fetchRetrieveUserQuotaSummary
-# marshals RetrieveUserQuotaSummaryRequest as JSON and POSTs to this endpoint.
+# CLI 1.5.28 and Manager 2.39.0: CodeAssistClient.fetchRetrieveUserQuotaSummary
+# marshals RetrieveUserQuotaSummaryRequest as JSON and POSTs to daily-cloudcode-pa.
+# The backend gates the Gemini Models summary group on the aidev_client + cl User-Agent tokens.
 # Public installed-app OAuth configuration also used by IDE getOAuth2Config;
 # these identify Google's shipped client, not private account credentials.
-_USAGE_URL = "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary"
+_USAGE_URL = "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary"
+_USAGE_USER_AGENT = "antigravity (aidev_client; cl=999999999)"
 _USAGE_OAUTH_URL = "https://oauth2.googleapis.com/token"
 _USAGE_OAUTH_ID = "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com"
 _USAGE_OAUTH_SECRET = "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"
@@ -1812,8 +1814,10 @@ class _UsageNoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def _usage_post(url: str, data: dict[str, Any] | bytes, token: str | None = None) -> dict[str, Any]:
-    headers = {"Content-Type": "application/json", "User-Agent": "antigravity"}
+def _usage_post(
+    url: str, data: dict[str, Any] | bytes, token: str | None = None
+) -> dict[str, Any]:
+    headers = {"Content-Type": "application/json", "User-Agent": _USAGE_USER_AGENT}
     if isinstance(data, dict):
         payload = json.dumps(data).encode("utf-8")
     else:
@@ -1902,10 +1906,14 @@ def _usage_auth(target_type: str, bundle: dict[str, Any]) -> tuple[str | None, s
 
 
 def _parse_usage(response: Any) -> list[dict[str, Any]]:
-    """Parse QuotaSummaryGroup/Bucket payload recovered from quota_summary.proto."""
+    """Parse QuotaSummary groups from aicode quota_status.proto or legacy quota_summary.proto."""
     if not isinstance(response, dict):
         raise UsageError("unsupported quota summary response")
-    body = response.get("response", response)
+    body = (
+        response["quotaSummary"]
+        if isinstance(response.get("quotaSummary"), dict)
+        else response.get("response", response)
+    )
     if not isinstance(body, dict) or not isinstance(body.get("groups"), list):
         raise UsageError("quota summary unavailable in this response")
     groups: list[dict[str, Any]] = []
@@ -1920,7 +1928,9 @@ def _parse_usage(response: Any) -> list[dict[str, Any]]:
         for bucket in group.get("buckets", []):
             if not isinstance(bucket, dict):
                 continue
-            window = bucket.get("window")
+            window = bucket.get("refreshWindowLabel")
+            if window is None:
+                window = bucket.get("window")
             if not isinstance(window, str) or window not in windows:
                 continue
             if window in seen:
