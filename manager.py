@@ -660,7 +660,7 @@ def cli_default_paths():
     return _dedup_newest(cands)
 
 # Manager auth result
-# Manager 2.38.0 and Extension 1.14.0 / agy 1.5.25 Windows x64:
+# Manager 2.38.0 Windows x64:
 # force hasValidAuth and fall through to token attachment.
 # cmp byte[rax+8],0 ; je ; mov rdx,[rsp+0x78] ; mov [rax+0x60],rdx
 # Replacing cmp/je with mov byte[rax+8],1 ; nop*2 selects the success path.
@@ -682,9 +682,16 @@ MANAGER_GATE_ARM64 = Gate(rb"\x03\x20\x40\x39[\x03\x23\x43\x63\x83\xa3\xc3\xe3].
 
 MANAGER_GATE = MultiGate(MANAGER_GATE_X64, MANAGER_GATE_ARM64, desc="hasValidAuth=true")
 
-# Extension reuses the verified Manager x64 gate.
+# Extension 1.14.0 / agy 1.5.28 Windows x64: cmp byte[rax+8],0 ; je ;
+# mov rdx,[rsp+0x70] ; mov [rax+0x60],rdx. Force hasValidAuth and attach the token.
+# Replacing cmp/je with mov byte[rax+8],1 ; nop*2 selects the success path.
+EXTENSION_GATE_X64 = Gate(
+    rb"\x80\x78\x08\x00\x74.\x48\x8b\x54\x24\x70\x48\x89\x50\x60",
+    rb"\xc6\x40\x08\x01\x90\x90\x48\x8b\x54\x24\x70\x48\x89\x50\x60",
+    b"\xc6\x40\x08\x01\x90\x90", desc="hub hasValidAuth=true", arch="x64")
+
 # ARM64 extension builds require their own verification before enabling them.
-EXTENSION_GATE = MultiGate(MANAGER_GATE_X64, desc="hub hasValidAuth=true")
+EXTENSION_GATE = MultiGate(EXTENSION_GATE_X64, desc="hub hasValidAuth=true")
 
 def extension_default_paths():
     return _dedup_newest([os.path.join(os.path.expanduser("~"), ".gemini", "bin", _bin("agy"))])
