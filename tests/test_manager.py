@@ -165,6 +165,10 @@ class GateStateTests(unittest.TestCase):
             # 6d37dca0411c925695687eadc38aa414693fa4ac6f8d91db82b768c2dd600b02.
             (manager.EXTENSION_GATE, manager.EXTENSION_GATE_X64, 0,
              "80780800743b488b54247048895060"),
+            # Extension backend agy 1.5.28 macOS ARM64, offset 0x28bc688, SHA256
+            # c3d7830aea80434d3be632b5a8a11e47bb3f765856c2aa010bc4f9f775eebac2.
+            (manager.EXTENSION_GATE, manager.MANAGER_GATE_ARM64, 0,
+             "03204039a3010036e31348a9031006a9"),
         )
         for multi, gate, offset, hex_source in fixtures:
             with self.subTest(target=multi.desc, arch=gate.arch):
@@ -179,6 +183,7 @@ class GateStateTests(unittest.TestCase):
              "e21700b5a00b00b402204039620b00373cd6fe97"
              "e04b00f9e12b00f9e0037cb2"),
             (manager.MANAGER_GATE, "03204039a4010036e31348a9031006a9"),
+            (manager.EXTENSION_GATE, "03204039a4010036e31348a9031006a9"),
         )
         for gate, hex_source in cases:
             with self.subTest(target=gate.desc), self.assertRaises(manager.SignatureNotFound):
@@ -231,14 +236,27 @@ class ExecutableRangeTests(unittest.TestCase):
 
 class ExtensionTests(unittest.TestCase):
     @staticmethod
-    def hub_code():
+    def hub_code(arch="x64"):
+        if arch == "arm64":
+            # Real agy 1.5.28 macOS ARM64 bytes; provenance is in GateStateTests.
+            return bytes.fromhex("03204039a3010036e31348a9031006a9")
         # agy 1.5.28 Windows x64, PersonalAuthValidator.Validate gate at 0x3137ffc.
         # Original SHA256: 6d37dca0411c925695687eadc38aa414693fa4ac6f8d91db82b768c2dd600b02.
         return bytes.fromhex("80780800743b488b54247048895060")
 
     @classmethod
-    def binary(cls, shared=False):
-        code = cls.hub_code()
+    def binary(cls, shared=False, arch="x64"):
+        code = cls.hub_code(arch)
+        if arch == "arm64":
+            if shared:
+                # Real agy 1.5.28 CLI gate alongside the ARM64 hub validator.
+                code = bytes.fromhex(
+                    "e11700b5a00b00b402204039620b00373cd6fe97"
+                    "e04b00f9e12b00f9e0037cb2") + b"\x00" * 8 + code
+            image = bytearray(_minimal_macho(cputype=0x0100000C))
+            struct.pack_into("<Q", image, 32 + 72 + 40, 0x80)
+            image[0x200:0x200 + len(code)] = code
+            return image
         if shared:
             # CLI 1.5.28 Windows x64 gate alongside the agy 1.5.28 hub validator.
             code = bytes.fromhex(
@@ -261,22 +279,31 @@ class ExtensionTests(unittest.TestCase):
                         self.assertEqual(manager.resolve("extension", None), path)
                     which.assert_not_called()
 
-    def test_extension_refuses_unverified_arm64_before_write(self):
-        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
-            path = os.path.join(tmp, "agy.exe")
-            original = _minimal_pe(code=self.hub_code(), machine=0xAA64)
-            _write(path, original)
-            self.assertEqual(manager.main(["patch", "extension", "--path-extension", path]), 1)
-            with open(path, "rb") as f:
-                self.assertEqual(f.read(), original)
-            self.assertFalse(os.path.exists(path + manager.BAK))
+    def test_extension_refuses_unsupported_or_ambiguous_arm64_before_write(self):
+        source = self.hub_code("arm64")
+        fix = manager.MANAGER_GATE_ARM64.fix
+        patched = fix + source[len(fix):]
+        for code in (self.hub_code(), source[:4] + b"\xa4" + source[5:],
+                     source * 2, patched * 2, source + patched):
+            with (self.subTest(code=code.hex()), tempfile.TemporaryDirectory() as tmp,
+                  contextlib.redirect_stdout(io.StringIO())):
+                path = os.path.join(tmp, "agy")
+                original = self.binary(arch="arm64")
+                original[0x200:0x200 + len(code)] = code
+                _write(path, original)
+                self.assertEqual(manager.main(["patch", "extension", "--path-extension", path]), 1)
+                with open(path, "rb") as f:
+                    self.assertEqual(f.read(), original)
+                self.assertFalse(os.path.exists(path + manager.BAK))
 
     def test_shared_cli_extension_backup_stays_pristine_in_both_orders(self):
-        for order in (("cli", "extension"), ("extension", "cli")):
-            with (self.subTest(order=order), tempfile.TemporaryDirectory() as tmp,
+        cases = ((arch, order) for arch in ("x64", "arm64")
+                 for order in (("cli", "extension"), ("extension", "cli")))
+        for arch, order in cases:
+            with (self.subTest(arch=arch, order=order), tempfile.TemporaryDirectory() as tmp,
                   contextlib.redirect_stdout(io.StringIO())):
                 path = os.path.join(tmp, "agy.exe")
-                original = self.binary(shared=True)
+                original = self.binary(shared=True, arch=arch)
                 _write(path, original)
                 args = ["--path-cli", path, "--path-extension", path]
                 for target in order:
@@ -284,7 +311,8 @@ class ExtensionTests(unittest.TestCase):
                 self.assertEqual(manager.main(["patch", *order, *args]), 0)
                 for target in order:
                     self.assertEqual(manager.SPEC[target]["status"](path)[0], "patched")
-                self.assertEqual(manager.gate_status(path, manager.MANAGER_GATE)[0], "unknown")
+                self.assertEqual(manager.gate_status(path, manager.MANAGER_GATE)[0],
+                                 "patched" if arch == "arm64" else "unknown")
                 self.assertEqual(manager.main(["status", "extension", *args]), 0)
                 self.assertEqual(manager.main(["patch", "extension", *args]), 0)
                 with open(path + manager.BAK, "rb") as f:

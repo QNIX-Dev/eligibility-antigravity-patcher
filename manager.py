@@ -690,8 +690,10 @@ EXTENSION_GATE_X64 = Gate(
     rb"\xc6\x40\x08\x01\x90\x90\x48\x8b\x54\x24\x70\x48\x89\x50\x60",
     b"\xc6\x40\x08\x01\x90\x90", desc="hub hasValidAuth=true", arch="x64")
 
-# ARM64 extension builds require their own verification before enabling them.
-EXTENSION_GATE = MultiGate(EXTENSION_GATE_X64, desc="hub hasValidAuth=true")
+# agy 1.5.28 macOS ARM64 uses the verified Manager ldrb/tbz and token-copy layout.
+# Reuse its mov w3,#1 ; strb w3,[x0,#8] replacement to force hasValidAuth.
+EXTENSION_GATE = MultiGate(EXTENSION_GATE_X64, MANAGER_GATE_ARM64,
+                           desc="hub hasValidAuth=true")
 
 def extension_default_paths():
     return _dedup_newest([os.path.join(os.path.expanduser("~"), ".gemini", "bin", _bin("agy"))])
