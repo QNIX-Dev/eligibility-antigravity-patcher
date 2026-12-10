@@ -143,18 +143,16 @@ class GateStateTests(unittest.TestCase):
 
     def test_current_signatures_recognize_original_and_patched_states(self):
         fixtures = (
-            # CLI 1.4.0 Windows x64, offset 0x2c98449, SHA256
-            # f5466e6aaf9f1345cae476fecb9aebb9e82c2ca8dfd43136fa9747fcf075e062.
+            # CLI 1.5.28 Windows x64, offset 0x3aeff34, SHA256
+            # 6d37dca0411c925695687eadc38aa414693fa4ac6f8d91db82b768c2dd600b02.
             (manager.CLI_GATE, manager.CLI_GATE_X64, 9,
-             "4885c90f841e020000807908000f85140200004889c890e81bdbfcff"
-             "48898424e000000048899c24e800000048898c24f0000000"),
-            # CLI 1.4.0 Linux ARM64, offset 0x862a818, SHA256
-            # 51a1839c1055a9c80bbab0494e3adad38d4b83af9762166443438742e90651ca.
-            # Identical bytes in macOS at 0x2503b58, SHA256
-            # a4502aaf310b2fd6eb657fcfec2fcc31a690fbbd0c2d14c8eefbb556409024ce.
+             "4885c90f84c7010000807908000f85bd0100004889c8e8fa6bfaff"
+             "488b0c2448898c2498000000488b4c240848894c2458"),
+            # CLI 1.5.28 Windows ARM64, offset 0x33514d8, SHA256
+            # 34c601ae6ee7e6eca0d6ae94090b77b2f12db75e3c6ae5868fda128e5335c774.
             (manager.CLI_GATE, manager.CLI_GATE_ARM64, 8,
-             "811500b5800c00b402204039420c00379457ff97"
-             "e0870ea9e28f0fa9e49710a9e69f11a9"),
+             "e11700b5a00b00b402204039620b00373cd6fe97"
+             "e04b00f9e12b00f9e0037cb2"),
             # Manager 2.38.0 Windows x64, offset 0x33865f4, SHA256
             # 4faa9277c25164c81036012c6aa1c8ebfa49e1aa482f51a0ba64cd5ef0bf9fd4.
             (manager.MANAGER_GATE, manager.MANAGER_GATE_X64, 0,
@@ -178,8 +176,8 @@ class GateStateTests(unittest.TestCase):
     def test_arm64_signatures_require_correct_registers(self):
         cases = (
             (manager.CLI_GATE,
-             "821500b5800c00b402204039420c00379457ff97"
-             "e0870ea9e28f0fa9e49710a9e69f11a9"),
+             "e21700b5a00b00b402204039620b00373cd6fe97"
+             "e04b00f9e12b00f9e0037cb2"),
             (manager.MANAGER_GATE, "03204039a4010036e31348a9031006a9"),
         )
         for gate, hex_source in cases:
@@ -242,10 +240,10 @@ class ExtensionTests(unittest.TestCase):
     def binary(cls, shared=False):
         code = cls.hub_code()
         if shared:
-            # CLI 1.4.0 Windows x64 gate alongside the agy 1.5.25 hub validator.
+            # CLI 1.5.28 Windows x64 gate alongside the agy 1.5.25 hub validator.
             code = bytes.fromhex(
-                "4885c90f841e020000807908000f85140200004889c890e81bdbfcff"
-                "48898424e000000048899c24e800000048898c24f0000000") + b"\x90" * 7 + code
+                "4885c90f84c7010000807908000f85bd0100004889c8e8fa6bfaff"
+                "488b0c2448898c2498000000488b4c240848894c2458") + b"\x90" * 7 + code
         image = bytearray(_minimal_pe(code=code))
         struct.pack_into("<I", image, 0x98 + 16, 0x80)
         return image
