@@ -87,15 +87,19 @@ Runs purely on the Python Standard Library (no installation required). Ideal for
 
 ---
 
-#### Option C: Claude Code Plugin (No Setup)
+#### Option C: Claude Code Plugin
 
-If you use [Claude Code](https://claude.ai/code), install the plugin once and patch with a single command — no cloning or Python setup required:
+If you use [Claude Code](https://claude.ai/code) with **Python 3.8+** installed on your system, install the plugin once and run it from any directory — no repository cloning or `pip install` required:
 
 ```
 /plugin install antigravity-patcher --marketplace QNIX-Dev/eligibility-antigravity-patcher
 ```
 
-Then type `/patch-antigravity` in any Claude Code session to automatically detect and patch all installed Antigravity applications.
+Available commands in any Claude Code session:
+- `/antigravity-patcher:status-antigravity` — check the patch status of all detected targets.
+- `/antigravity-patcher:patch-antigravity` — detect and patch Antigravity applications (asks for explicit opt-in if macOS Library Validation requires `--macos-disable-library-validation`).
+- `/antigravity-patcher:restore-antigravity` — restore original unpatched files from backups.
+- `/antigravity-patcher:accounts-antigravity` — manage account profiles and inspect quota usage.
 
 ---
 

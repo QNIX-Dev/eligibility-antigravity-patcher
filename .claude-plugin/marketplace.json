@@ -9,7 +9,7 @@
     {
       "name": "antigravity-patcher",
       "source": "./",
-      "description": "Patches Antigravity Manager, CLI, IDE, and Extension to bypass location restrictions on Windows, Linux, and macOS.",
+      "description": "Patches Antigravity Manager, CLI, IDE, and Extension to bypass location restrictions on Windows, Linux, and macOS. Requires Python 3.8+ on PATH.",
       "version": "1.0.0"
     }
   ]

@@ -87,15 +87,19 @@ cd eligibility-antigravity-patcher
 
 ---
 
-#### Вариант В: Плагин Claude Code (без настройки)
+#### Вариант В: Плагин Claude Code
 
-Если вы используете [Claude Code](https://claude.ai/code), установите плагин один раз — и патчите одной командой без клонирования репозитория:
+Если вы используете [Claude Code](https://claude.ai/code) и в системе установлен **Python 3.8+**, установите плагин один раз и запускайте команды из любого каталога — без клонирования репозитория и без `pip install`:
 
 ```
 /plugin install antigravity-patcher --marketplace QNIX-Dev/eligibility-antigravity-patcher
 ```
 
-После установки введите `/patch-antigravity` в любой сессии Claude Code — приложения обнаруживаются и патчатся автоматически.
+Доступные команды в любой сессии Claude Code:
+- `/antigravity-patcher:status-antigravity` — проверить статус патча для всех найденных приложений.
+- `/antigravity-patcher:patch-antigravity` — обнаружить и пропатчить приложения Antigravity (при необходимости `--macos-disable-library-validation` в macOS запрашивается явное подтверждение).
+- `/antigravity-patcher:restore-antigravity` — восстановить исходные файлы из резервных копий.
+- `/antigravity-patcher:accounts-antigravity` — управлять профилями аккаунтов и проверять квоты.
 
 ---
 
