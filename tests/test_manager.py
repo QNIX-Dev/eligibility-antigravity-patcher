@@ -128,15 +128,15 @@ def _mac_app(tmp, electron=False):
 
 
 CLI_X64_BYTES = bytes.fromhex(
-    # CLI 1.5.28 Windows x64, offset 0x3aeff34, SHA256
-    # 6d37dca0411c925695687eadc38aa414693fa4ac6f8d91db82b768c2dd600b02.
-    "4885c90f84c7010000807908000f85bd0100004889c8e8fa6bfaff"
-    "488b0c2448898c2498000000488b4c240848894c2458"
+    # CLI 1.5.29 Linux x64, offset 0xccfaccb, SHA256
+    # 1cb441ddb6f4dd38e8c3a1e1bf1e11b9509da7a2deac5d1e9bba9de27111a608.
+    "4885c90f84d0010000807908000f85c60100004889c8e85a61faff"
+    "488b0c2448898c24a8000000488b4c240848894c2460b81000"
 )
 CLI_ARM64_BYTES = bytes.fromhex(
-    # CLI 1.5.28 Windows ARM64, offset 0x33514d8, SHA256
-    # 34c601ae6ee7e6eca0d6ae94090b77b2f12db75e3c6ae5868fda128e5335c774.
-    "e11700b5a00b00b402204039620b00373cd6fe97e04b00f9e12b00f9e0037cb2"
+    # CLI 1.5.29 macOS ARM64, offset 0x31e5ed8, SHA256
+    # f8ffec89593776a52ce407b25b8d784d25228b34595725647cf6b28fdc70dd91.
+    "02204039620b00374cd3fe97e05300f9e12f00f9e0037cb2"
 )
 MANAGER_X64_BYTES = bytes.fromhex(
     # Manager 2.38.0 Windows x64, offset 0x33865f4, SHA256
@@ -158,7 +158,7 @@ class SignatureAndFormatTests(unittest.TestCase):
     def test_current_signatures_recognize_original_patched_and_reject_wrong_registers(self):
         fixtures = (
             (manager.CLI_GATE, manager.CLI_GATE_X64, 9, CLI_X64_BYTES),
-            (manager.CLI_GATE, manager.CLI_GATE_ARM64, 8, CLI_ARM64_BYTES),
+            (manager.CLI_GATE, manager.CLI_GATE_ARM64, 0, CLI_ARM64_BYTES),
             (manager.MANAGER_GATE, manager.MANAGER_GATE_X64, 0, MANAGER_X64_BYTES),
             (manager.MANAGER_GATE, manager.MANAGER_GATE_ARM64, 0, MANAGER_ARM64_BYTES),
             (manager.EXTENSION_GATE, manager.EXTENSION_GATE_X64, 0, EXTENSION_X64_BYTES),
@@ -178,7 +178,7 @@ class SignatureAndFormatTests(unittest.TestCase):
             tgate.find(token + token)
 
         for gate, bad_hex in (
-            (manager.CLI_GATE, "e21700b5a00b00b402204039620b00373cd6fe97e04b00f9e12b00f9e0037cb2"),
+            (manager.CLI_GATE, "01204039610b00373cd6fe97e04b00f9e12b00f9e0037cb2"),
             (manager.MANAGER_GATE, "03204039a4010036e31348a9031006a9"),
             (manager.EXTENSION_GATE, "03204039a4010036e31348a9031006a9"),
         ):
