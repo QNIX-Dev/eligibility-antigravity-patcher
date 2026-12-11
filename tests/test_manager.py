@@ -134,9 +134,9 @@ CLI_X64_BYTES = bytes.fromhex(
     "488b0c2448898c2498000000488b4c240848894c2458"
 )
 CLI_ARM64_BYTES = bytes.fromhex(
-    # CLI 1.5.28 Windows ARM64, offset 0x33514d8, SHA256
-    # 34c601ae6ee7e6eca0d6ae94090b77b2f12db75e3c6ae5868fda128e5335c774.
-    "e11700b5a00b00b402204039620b00373cd6fe97e04b00f9e12b00f9e0037cb2"
+    # CLI 1.5.29 macOS ARM64, offset 0x31e5ed8, SHA256
+    # 73515a20ad4c9902aabf1bb2198099eaf1d9b5d96b700c96d16dbc166a1093a4.
+    "811500b5a00b00b402204039620b00374cd3fe97e05300f9e12f00f9e0037cb2"
 )
 MANAGER_X64_BYTES = bytes.fromhex(
     # Manager 2.38.0 Windows x64, offset 0x33865f4, SHA256
@@ -178,7 +178,7 @@ class SignatureAndFormatTests(unittest.TestCase):
             tgate.find(token + token)
 
         for gate, bad_hex in (
-            (manager.CLI_GATE, "e21700b5a00b00b402204039620b00373cd6fe97e04b00f9e12b00f9e0037cb2"),
+            (manager.CLI_GATE, "821500b5a00b00b402204039620b00374cd3fe97e05300f9e12f00f9e0037cb2"),
             (manager.MANAGER_GATE, "03204039a4010036e31348a9031006a9"),
             (manager.EXTENSION_GATE, "03204039a4010036e31348a9031006a9"),
         ):
