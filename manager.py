@@ -1071,14 +1071,14 @@ def _cli_arm64_context(
     )
 
 
-# CLI 1.5.28 arm64: ldrb w2,[x0,#8] ; tbnz w2,#0,eligible ;
-# bl IneligibilityFromResult ; str x0,[sp,#0x90] ; str x1,[sp,#0x50] ; mov x0,#16.
+# CLI 1.5.29 macOS arm64 (file offset 0x31e5ed8): ldrb w2,[x0,#8] ; tbnz w2,#0,eligible ;
+# bl IneligibilityFromResult ; str x0,[sp,#0xA0] ; str x1,[sp,#0x58] ; mov x0,#16.
 # mov w2,#1 selects the existing eligible branch.
 CLI_GATE_ARM64 = Gate(
     rb"\x02\x20\x40\x39[\x02\x22\x42\x62\x82\xa2\xc2\xe2].[\x00-\x07]\x37"
-    rb"...[\x94-\x97]\xe0\x4b\x00\xf9\xe1\x2b\x00\xf9\xe0\x03\x7c\xb2",
+    rb"...[\x94-\x97]\xe0\x53\x00\xf9\xe1\x2f\x00\xf9\xe0\x03\x7c\xb2",
     rb"\x22\x00\x80\x52[\x02\x22\x42\x62\x82\xa2\xc2\xe2].[\x00-\x07]\x37"
-    rb"...[\x94-\x97]\xe0\x4b\x00\xf9\xe1\x2b\x00\xf9\xe0\x03\x7c\xb2",
+    rb"...[\x94-\x97]\xe0\x53\x00\xf9\xe1\x2f\x00\xf9\xe0\x03\x7c\xb2",
     b"\x22\x00\x80\x52",
     desc="eligibility screen off (arm64)",
     arch="arm64",
