@@ -1040,16 +1040,17 @@ def _gate_write(
 # =============================================================================
 
 # CLI eligibility screen
-# CLI 1.5.28 x64 handleAuthResult.func1: test rcx,rcx ; je ; cmp byte[rcx+8],0 ; jne eligible ;
-# mov rax,rcx ; call IneligibilityFromResult ; copy stack results to +0x98/+0x58.
+# CLI 1.5.29 Linux x64 handleAuthResult.func1: test rcx,rcx ; je ; cmp byte[rcx+8],0 ; jne eligible ;
+# mov rax,rcx ; call IneligibilityFromResult ; copy stack results to [rsp+0xa8]/[rsp+0x60].
+# The low byte of the mov [rsp+disp32] displacement varies with frame layout, so keep it a wildcard.
 # Repeating test rcx,rcx keeps ZF=0, so jne selects eligible without changing the formatter.
 CLI_GATE_X64 = Gate(
     rb"\x48\x85\xc9\x0f\x84....\x80\x79\x08\x00\x0f\x85....\x48\x89\xc8\xe8...."
-    rb"\x48\x8b\x0c\x24\x48\x89\x8c\x24\x98\x00\x00\x00"
-    rb"\x48\x8b\x4c\x24\x08\x48\x89\x4c\x24\x58",
+    rb"\x48\x8b\x0c\x24\x48\x89\x8c\x24.\x00\x00\x00"
+    rb"\x48\x8b\x4c\x24\x08\x48\x89\x4c\x24",
     rb"\x48\x85\xc9\x0f\x84....\x48\x85\xc9\x90\x0f\x85....\x48\x89\xc8\xe8...."
-    rb"\x48\x8b\x0c\x24\x48\x89\x8c\x24\x98\x00\x00\x00"
-    rb"\x48\x8b\x4c\x24\x08\x48\x89\x4c\x24\x58",
+    rb"\x48\x8b\x0c\x24\x48\x89\x8c\x24.\x00\x00\x00"
+    rb"\x48\x8b\x4c\x24\x08\x48\x89\x4c\x24",
     b"\x48\x85\xc9\x90",
     offset=9,
     desc="eligibility screen off (x64)",
@@ -1057,32 +1058,16 @@ CLI_GATE_X64 = Gate(
 )
 
 
-def _cli_arm64_context(
-    data: bytes | mmap.mmap, match: re.Match[bytes], start: int, end: int
-) -> bool:
-    del end
-    offset = match.start()
-    if offset - 8 < start:
-        return False
-    cbnz_x1, cbz_x0 = struct.unpack_from("<II", data, offset - 8)
-    return (
-        (cbnz_x1 & 0xFF00001F) == 0xB5000001
-        and (cbz_x0 & 0xFF00001F) == 0xB4000000
-    )
-
-
-# CLI 1.5.28 arm64: ldrb w2,[x0,#8] ; tbnz w2,#0,eligible ;
-# bl IneligibilityFromResult ; str x0,[sp,#0x90] ; str x1,[sp,#0x50] ; mov x0,#16.
-# mov w2,#1 selects the existing eligible branch.
+# CLI 1.5.29 macOS arm64: bl <eligibility-check> ; tbz w1,#0,ineligible ;
+# ldp x2,x3,[x0] ; str x3,[sp,#0x38] ; str x2,[sp,#0x58].
+# Replacing the tbz with a nop makes execution always fall through to the
+# eligible setup (ldp/str pair); the later formatter path stays unchanged.
 CLI_GATE_ARM64 = Gate(
-    rb"\x02\x20\x40\x39[\x02\x22\x42\x62\x82\xa2\xc2\xe2].[\x00-\x07]\x37"
-    rb"...[\x94-\x97]\xe0\x4b\x00\xf9\xe1\x2b\x00\xf9\xe0\x03\x7c\xb2",
-    rb"\x22\x00\x80\x52[\x02\x22\x42\x62\x82\xa2\xc2\xe2].[\x00-\x07]\x37"
-    rb"...[\x94-\x97]\xe0\x4b\x00\xf9\xe1\x2b\x00\xf9\xe0\x03\x7c\xb2",
-    b"\x22\x00\x80\x52",
+    rb"\x81\x06\x00\x36\x02\x0c\x40\xa9\xe3\x1f\x00\xf9\xe2\x2f\x00\xf9",
+    rb"\x1f\x20\x03\xd5\x02\x0c\x40\xa9\xe3\x1f\x00\xf9\xe2\x2f\x00\xf9",
+    b"\x1f\x20\x03\xd5",
     desc="eligibility screen off (arm64)",
     arch="arm64",
-    accept=_cli_arm64_context,
 )
 
 CLI_GATE = MultiGate(CLI_GATE_X64, CLI_GATE_ARM64, desc="eligibility screen off")
