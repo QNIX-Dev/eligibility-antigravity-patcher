@@ -134,9 +134,9 @@ CLI_X64_BYTES = bytes.fromhex(
     "488b0c2448898c24a8000000488b4c240848894c2460b81000"
 )
 CLI_ARM64_BYTES = bytes.fromhex(
-    # CLI 1.5.29 macOS ARM64, offset 0x2041348, SHA256
-    # a4f5db27f39f2ba50515563d53f5ff99cb024434471a79601085959254f19522.
-    "3668019481060036020c40a9e31f00f9e22f00f9"
+    # CLI 1.5.29 macOS ARM64, offset 0x31e5ed8, SHA256
+    # f8ffec89593776a52ce407b25b8d784d25228b34595725647cf6b28fdc70dd91.
+    "02204039620b00374cd3fe97e05300f9e12f00f9e0037cb2"
 )
 MANAGER_X64_BYTES = bytes.fromhex(
     # Manager 2.38.0 Windows x64, offset 0x33865f4, SHA256
@@ -158,7 +158,7 @@ class SignatureAndFormatTests(unittest.TestCase):
     def test_current_signatures_recognize_original_patched_and_reject_wrong_registers(self):
         fixtures = (
             (manager.CLI_GATE, manager.CLI_GATE_X64, 9, CLI_X64_BYTES),
-            (manager.CLI_GATE, manager.CLI_GATE_ARM64, 4, CLI_ARM64_BYTES),
+            (manager.CLI_GATE, manager.CLI_GATE_ARM64, 0, CLI_ARM64_BYTES),
             (manager.MANAGER_GATE, manager.MANAGER_GATE_X64, 0, MANAGER_X64_BYTES),
             (manager.MANAGER_GATE, manager.MANAGER_GATE_ARM64, 0, MANAGER_ARM64_BYTES),
             (manager.EXTENSION_GATE, manager.EXTENSION_GATE_X64, 0, EXTENSION_X64_BYTES),
@@ -178,7 +178,7 @@ class SignatureAndFormatTests(unittest.TestCase):
             tgate.find(token + token)
 
         for gate, bad_hex in (
-            (manager.CLI_GATE, "36680194a00b00b402204039620b00373cd6fe97e04b00f9e12b00f9e0037cb2"),
+            (manager.CLI_GATE, "01204039610b00373cd6fe97e04b00f9e12b00f9e0037cb2"),
             (manager.MANAGER_GATE, "03204039a4010036e31348a9031006a9"),
             (manager.EXTENSION_GATE, "03204039a4010036e31348a9031006a9"),
         ):

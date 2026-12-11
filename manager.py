@@ -1058,14 +1058,15 @@ CLI_GATE_X64 = Gate(
 )
 
 
-# CLI 1.5.29 macOS arm64: bl <eligibility-check> ; tbz w1,#0,ineligible ;
-# ldp x2,x3,[x0] ; str x3,[sp,#0x38] ; str x2,[sp,#0x58].
-# Replacing the tbz with a nop makes execution always fall through to the
-# eligible setup (ldp/str pair); the later formatter path stays unchanged.
+# CLI 1.5.29 arm64 eligibility gate (handleAuthResult.func1 continuation):
+# ldrb w2,[x0,#8] ; tbnz w2,#0,eligible ; bl IneligibilityFromResult ;
+# str x0,[sp,#0xa0] ; str x1,[sp,#0x58]. The tbnz/bl displacements and the
+# stack spill displacements vary with frame layout, so keep them wildcards.
+# mov w2,#1 makes the following tbnz always take the eligible branch.
 CLI_GATE_ARM64 = Gate(
-    rb"\x81\x06\x00\x36\x02\x0c\x40\xa9\xe3\x1f\x00\xf9\xe2\x2f\x00\xf9",
-    rb"\x1f\x20\x03\xd5\x02\x0c\x40\xa9\xe3\x1f\x00\xf9\xe2\x2f\x00\xf9",
-    b"\x1f\x20\x03\xd5",
+    rb"\x02\x20\x40\x39\x62..\x37...[\x94-\x97]\xe0.\x00\xf9\xe1.\x00\xf9",
+    rb"\x22\x00\x80\x52\x62..\x37...[\x94-\x97]\xe0.\x00\xf9\xe1.\x00\xf9",
+    b"\x22\x00\x80\x52",
     desc="eligibility screen off (arm64)",
     arch="arm64",
 )
