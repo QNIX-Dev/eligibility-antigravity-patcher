@@ -1071,7 +1071,7 @@ def _cli_arm64_context(
     )
 
 
-# CLI 1.5.29 macOS arm64 (file offset 0x31e5ed8): ldrb w2,[x0,#8] ; tbnz w2,#0,eligible ;
+# CLI 1.5.29-1.5.30 macOS arm64 (1.5.30 file offset 0x3259e58): ldrb w2,[x0,#8] ; tbnz w2,#0,eligible ;
 # bl IneligibilityFromResult ; str x0,[sp,#0xA0] ; str x1,[sp,#0x58] ; mov x0,#16.
 # mov w2,#1 selects the existing eligible branch.
 CLI_GATE_ARM64 = Gate(
