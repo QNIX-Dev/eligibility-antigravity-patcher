@@ -128,15 +128,15 @@ def _mac_app(tmp, electron=False):
 
 
 CLI_X64_BYTES = bytes.fromhex(
-    # CLI 1.5.28 Windows x64, offset 0x3aeff34, SHA256
-    # 6d37dca0411c925695687eadc38aa414693fa4ac6f8d91db82b768c2dd600b02.
-    "4885c90f84c7010000807908000f85bd0100004889c8e8fa6bfaff"
-    "488b0c2448898c2498000000488b4c240848894c2458"
+    # CLI 1.5.30 macOS x64, offset 0x3a4776b, SHA256
+    # 2dcd2bae87fdf081ae931fcce9069fce545aad230b2be0ba1cc8cd62ba5bfdea.
+    "4885c90f84d0010000807908000f85c60100004889c8e8fa3dfaff"
+    "488b0c2448898c24a8000000488b4c240848894c2460"
 )
 CLI_ARM64_BYTES = bytes.fromhex(
-    # CLI 1.5.28 Windows ARM64, offset 0x33514d8, SHA256
-    # 34c601ae6ee7e6eca0d6ae94090b77b2f12db75e3c6ae5868fda128e5335c774.
-    "e11700b5a00b00b402204039620b00373cd6fe97e04b00f9e12b00f9e0037cb2"
+    # CLI 1.5.30 macOS ARM64, ldrb at 0x3259e58, SHA256
+    # 7cd27f5a70f4ac8987f71f63bd46cea9be4eb02eb7782495dce665c7b37adc11.
+    "411800b5a00b00b402204039620b003738ccfe97e05300f9e12f00f9e0037cb2"
 )
 MANAGER_X64_BYTES = bytes.fromhex(
     # Manager 2.38.0 Windows x64, offset 0x33865f4, SHA256
@@ -178,7 +178,7 @@ class SignatureAndFormatTests(unittest.TestCase):
             tgate.find(token + token)
 
         for gate, bad_hex in (
-            (manager.CLI_GATE, "e21700b5a00b00b402204039620b00373cd6fe97e04b00f9e12b00f9e0037cb2"),
+            (manager.CLI_GATE, "421800b5a00b00b402204039620b003738ccfe97e05300f9e12f00f9e0037cb2"),
             (manager.MANAGER_GATE, "03204039a4010036e31348a9031006a9"),
             (manager.EXTENSION_GATE, "03204039a4010036e31348a9031006a9"),
         ):
@@ -816,7 +816,8 @@ class DesktopProfileTests(unittest.TestCase):
             with mock.patch.object(manager.subprocess, "Popen") as launch:
                 launch.return_value.wait.return_value = 0
                 self.assertEqual(manager.desktop_profile_open("work"), 0)
-                self.assertEqual(os.path.realpath(launch.call_args.args[0][0]), manager._mac_bundle_main(copied_app))
+                self.assertEqual(os.path.realpath(launch.call_args.args[0][0]),
+                                 os.path.realpath(manager._mac_bundle_main(copied_app)))
                 self.assertEqual(launch.call_args.kwargs["umask"], 0o077)
                 # Legacy un-namespaced profile is refused before launching
                 _write(os.path.join(copied_app, "Contents", "Resources", "bin", "language_server"), self.token_binary())
