@@ -1123,13 +1123,13 @@ def cli_default_paths() -> list[str]:
 
 
 # Manager auth result
-# Manager 2.38.0 Windows x64:
-# force hasValidAuth and fall through to token attachment.
-# cmp byte[rax+8],0 ; je ; mov rdx,[rsp+0x78] ; mov [rax+0x60],rdx
+# Manager 44.9.1 Windows x64: force hasValidAuth and fall through to token
+# attachment. The frame grew, so the token is copied from a 32-bit stack slot:
+# cmp byte[rax+8],0 ; je ; mov rdx,[rsp+0x90] ; mov [rax+0x60],rdx
 # Replacing cmp/je with mov byte[rax+8],1 ; nop*2 selects the success path.
 MANAGER_GATE_X64 = Gate(
-    rb"\x80\x78\x08\x00\x74.\x48\x8b\x54\x24\x78\x48\x89\x50\x60",
-    rb"\xc6\x40\x08\x01\x90\x90\x48\x8b\x54\x24\x78\x48\x89\x50\x60",
+    rb"\x80\x78\x08\x00\x74.\x48\x8b\x94\x24\x90\x00\x00\x00\x48\x89\x50\x60",
+    rb"\xc6\x40\x08\x01\x90\x90\x48\x8b\x94\x24\x90\x00\x00\x00\x48\x89\x50\x60",
     b"\xc6\x40\x08\x01\x90\x90",
     desc="hasValidAuth=true",
     arch="x64",

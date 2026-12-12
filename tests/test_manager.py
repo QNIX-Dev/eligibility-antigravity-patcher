@@ -139,9 +139,9 @@ CLI_ARM64_BYTES = bytes.fromhex(
     "e11700b5a00b00b402204039620b00373cd6fe97e04b00f9e12b00f9e0037cb2"
 )
 MANAGER_X64_BYTES = bytes.fromhex(
-    # Manager 2.38.0 Windows x64, offset 0x33865f4, SHA256
-    # 4faa9277c25164c81036012c6aa1c8ebfa49e1aa482f51a0ba64cd5ef0bf9fd4.
-    "80780800743e488b54247848895060"
+    # Manager 44.9.1 Windows x64, offset 0x23be580 (language_server.exe of
+    # 2026-12-12): the token is attached from the disp32 slot [rsp+0x90].
+    "807808007447488b94249000000048895060"
 )
 MANAGER_ARM64_BYTES = bytes.fromhex(
     # Manager 2.38.0 Windows ARM64 (0x2dc6a4c) & Extension agy 1.5.28 macOS ARM64 (0x28bc688).
