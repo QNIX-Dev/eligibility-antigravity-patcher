@@ -128,10 +128,10 @@ def _mac_app(tmp, electron=False):
 
 
 CLI_X64_BYTES = bytes.fromhex(
-    # CLI 1.5.28 Windows x64, offset 0x3aeff34, SHA256
-    # 6d37dca0411c925695687eadc38aa414693fa4ac6f8d91db82b768c2dd600b02.
-    "4885c90f84c7010000807908000f85bd0100004889c8e8fa6bfaff"
-    "488b0c2448898c2498000000488b4c240848894c2458"
+    # CLI 1.5.30 Linux x64, offset 0xcf625cb, SHA256
+    # 54665b3dac7445b08a0c2807e6db12de03ff5872e3d3adb59f8a0a8b1ead9c78.
+    "4885c90f84d0010000807908000f85c60100004889c8e8fa3dfaff"
+    "488b0c2448898c24a8000000488b4c240848894c2460"
 )
 CLI_ARM64_BYTES = bytes.fromhex(
     # CLI 1.5.30 macOS ARM64, offset 0x3259e58, SHA256
