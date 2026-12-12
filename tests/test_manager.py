@@ -143,6 +143,11 @@ MANAGER_X64_BYTES = bytes.fromhex(
     # 4faa9277c25164c81036012c6aa1c8ebfa49e1aa482f51a0ba64cd5ef0bf9fd4.
     "80780800743e488b54247848895060"
 )
+MANAGER_X64_240_BYTES = bytes.fromhex(
+    # Manager 2.40.0 Windows x64, offset 0x23be580, SHA256
+    # 9120f81fc34ad378eabe75d378384c25397c9d8c1a58cc0de1538afad9e49489.
+    "807808007447488b94249000000048895060"
+)
 MANAGER_ARM64_BYTES = bytes.fromhex(
     # Manager 2.38.0 Windows ARM64 (0x2dc6a4c) & Extension agy 1.5.28 macOS ARM64 (0x28bc688).
     "03204039a3010036e31348a9031006a9"
@@ -160,6 +165,7 @@ class SignatureAndFormatTests(unittest.TestCase):
             (manager.CLI_GATE, manager.CLI_GATE_X64, 9, CLI_X64_BYTES),
             (manager.CLI_GATE, manager.CLI_GATE_ARM64, 8, CLI_ARM64_BYTES),
             (manager.MANAGER_GATE, manager.MANAGER_GATE_X64, 0, MANAGER_X64_BYTES),
+            (manager.MANAGER_GATE, manager.MANAGER_GATE_X64_240, 0, MANAGER_X64_240_BYTES),
             (manager.MANAGER_GATE, manager.MANAGER_GATE_ARM64, 0, MANAGER_ARM64_BYTES),
             (manager.EXTENSION_GATE, manager.EXTENSION_GATE_X64, 0, EXTENSION_X64_BYTES),
             (manager.EXTENSION_GATE, manager.MANAGER_GATE_ARM64, 0, MANAGER_ARM64_BYTES),
