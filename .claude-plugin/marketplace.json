@@ -1,0 +1,19 @@
+{
+  "name": "antigravity-patcher",
+  "owner": {
+    "name": "QNIX-Dev",
+    "url": "https://github.com/QNIX-Dev"
+  },
+  "metadata": {
+    "description": "Claude Code plugin for patching Antigravity tools to bypass location restrictions",
+    "version": "1.0.0"
+  },
+  "plugins": [
+    {
+      "name": "antigravity-patcher",
+      "source": "./",
+      "description": "Patches Antigravity Manager, CLI, IDE, and Extension to bypass location restrictions on Windows, Linux, and macOS. Requires Python 3.8+ on PATH.",
+      "version": "1.0.0"
+    }
+  ]
+}

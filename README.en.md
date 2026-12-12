@@ -85,6 +85,28 @@ Runs purely on the Python Standard Library (no installation required). Ideal for
 | `python manager.py patch <cli\|manager\|ide\|extension>` | Patch only the specified applications. |
 | `python manager.py accounts <scope> <action> [options]` | Manage account profiles (Windows & macOS) and inspect quotas (details below). |
 
+---
+
+#### Option C: Claude Code Plugin
+
+If you use [Claude Code](https://claude.ai/code) with **Python 3.8+** installed on your system, install the plugin once and run it from any directory — no repository cloning or `pip install` required:
+
+```
+/plugin marketplace add QNIX-Dev/eligibility-antigravity-patcher
+/plugin install antigravity-patcher@antigravity-patcher
+```
+
+> [!NOTE]
+> The plugin runs the bundled `manager.py`, so it still needs Python 3.8+ on `PATH` (`python3`/`python` on macOS and Linux, `py -3`/`python` on Windows). If no usable interpreter is found, the skills stop with an install hint instead of running. On macOS, `--macos-disable-library-validation` is never added automatically: the patch skill first tries the normal path and asks for your explicit opt-in only if Library Validation blocks it.
+
+Available commands in any Claude Code session:
+- `/antigravity-patcher:status-antigravity` — check the patch status of all detected targets.
+- `/antigravity-patcher:patch-antigravity` — detect and patch Antigravity applications (asks for explicit opt-in if macOS Library Validation requires `--macos-disable-library-validation`).
+- `/antigravity-patcher:restore-antigravity` — restore original unpatched files from backups.
+- `/antigravity-patcher:accounts-antigravity` — manage account profiles and inspect quota usage.
+
+---
+
 > [!TIP]
 > If your application is installed in a custom directory, you can override automatic detection by passing the path manually:
 > ```bash

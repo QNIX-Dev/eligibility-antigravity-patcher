@@ -85,6 +85,28 @@ cd eligibility-antigravity-patcher
 | `python manager.py patch <cli\|manager\|ide\|extension>` | Пропатчить только выбранные приложения. |
 | `python manager.py accounts <область> <действие> [параметры]` | Управление профилями (Windows и macOS) и мониторинг квот (подробнее см. ниже). |
 
+---
+
+#### Вариант В: Плагин Claude Code
+
+Если вы используете [Claude Code](https://claude.ai/code) и в системе установлен **Python 3.8+**, установите плагин один раз и запускайте команды из любого каталога — без клонирования репозитория и без `pip install`:
+
+```
+/plugin marketplace add QNIX-Dev/eligibility-antigravity-patcher
+/plugin install antigravity-patcher@antigravity-patcher
+```
+
+> [!NOTE]
+> Плагин запускает встроенный `manager.py`, поэтому Python 3.8+ по-прежнему должен быть в `PATH` (`python3`/`python` в macOS и Linux, `py -3`/`python` в Windows). Если подходящий интерпретатор не найден, навыки останавливаются с подсказкой по установке. В macOS флаг `--macos-disable-library-validation` никогда не добавляется автоматически: сначала выполняется обычный патч, и явное согласие запрашивается, только если его блокирует Library Validation.
+
+Доступные команды в любой сессии Claude Code:
+- `/antigravity-patcher:status-antigravity` — проверить статус патча для всех найденных приложений.
+- `/antigravity-patcher:patch-antigravity` — обнаружить и пропатчить приложения Antigravity (при необходимости `--macos-disable-library-validation` в macOS запрашивается явное подтверждение).
+- `/antigravity-patcher:restore-antigravity` — восстановить исходные файлы из резервных копий.
+- `/antigravity-patcher:accounts-antigravity` — управлять профилями аккаунтов и проверять квоты.
+
+---
+
 > [!TIP]
 > Если ваше приложение установлено в нестандартную директорию, вы можете вручную указать путь к нему:
 > ```bash
