@@ -1135,6 +1135,19 @@ MANAGER_GATE_X64 = Gate(
     arch="x64",
 )
 
+# Manager 2.40.0 Windows x64: the token spill moved from [rsp+0x78] to [rsp+0x90]
+# (disp32 encoding) and a second token store to [rax+0x68] was added.
+# Gate shape is unchanged: cmp byte[rax+8],0 ; je ; mov rdx,[rsp+0x90] ;
+# mov [rax+0x60],rdx. Replacing cmp/je with mov byte[rax+8],1 ; nop*2 selects
+# the success path and keeps the token-attachment block.
+MANAGER_GATE_X64_240 = Gate(
+    rb"\x80\x78\x08\x00\x74.\x48\x8b\x94\x24\x90\x00\x00\x00\x48\x89\x50\x60",
+    rb"\xc6\x40\x08\x01\x90\x90\x48\x8b\x94\x24\x90\x00\x00\x00\x48\x89\x50\x60",
+    b"\xc6\x40\x08\x01\x90\x90",
+    desc="hasValidAuth=true",
+    arch="x64",
+)
+
 # Manager 2.38.0 Windows arm64: verified against the installer's language_server.exe.
 # Force hasValidAuth and remove the token-attachment branch.
 #   ldrb w3,[x0,#8] ; tbz w3,#0,skip  ->  mov w3,#1 ; strb w3,[x0,#8]
@@ -1150,7 +1163,9 @@ MANAGER_GATE_ARM64 = Gate(
     arch="arm64",
 )
 
-MANAGER_GATE = MultiGate(MANAGER_GATE_X64, MANAGER_GATE_ARM64, desc="hasValidAuth=true")
+MANAGER_GATE = MultiGate(
+    MANAGER_GATE_X64, MANAGER_GATE_X64_240, MANAGER_GATE_ARM64, desc="hasValidAuth=true"
+)
 
 # Extension 1.14.0 / agy 1.5.28 Windows x64: cmp byte[rax+8],0 ; je ;
 # mov rdx,[rsp+0x70] ; mov [rax+0x60],rdx. Force hasValidAuth and attach the token.
