@@ -92,8 +92,12 @@ cd eligibility-antigravity-patcher
 Если вы используете [Claude Code](https://claude.ai/code) и в системе установлен **Python 3.8+**, установите плагин один раз и запускайте команды из любого каталога — без клонирования репозитория и без `pip install`:
 
 ```
-/plugin install antigravity-patcher --marketplace QNIX-Dev/eligibility-antigravity-patcher
+/plugin marketplace add QNIX-Dev/eligibility-antigravity-patcher
+/plugin install antigravity-patcher@antigravity-patcher
 ```
+
+> [!NOTE]
+> Плагин запускает встроенный `manager.py`, поэтому Python 3.8+ по-прежнему должен быть в `PATH` (`python3`/`python` в macOS и Linux, `py -3`/`python` в Windows). Если подходящий интерпретатор не найден, навыки останавливаются с подсказкой по установке. В macOS флаг `--macos-disable-library-validation` никогда не добавляется автоматически: сначала выполняется обычный патч, и явное согласие запрашивается, только если его блокирует Library Validation.
 
 Доступные команды в любой сессии Claude Code:
 - `/antigravity-patcher:status-antigravity` — проверить статус патча для всех найденных приложений.

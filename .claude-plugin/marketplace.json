@@ -1,9 +1,12 @@
 {
   "name": "antigravity-patcher",
-  "description": "Claude Code plugin for patching Antigravity tools to bypass location restrictions",
   "owner": {
     "name": "QNIX-Dev",
     "url": "https://github.com/QNIX-Dev"
+  },
+  "metadata": {
+    "description": "Claude Code plugin for patching Antigravity tools to bypass location restrictions",
+    "version": "1.0.0"
   },
   "plugins": [
     {

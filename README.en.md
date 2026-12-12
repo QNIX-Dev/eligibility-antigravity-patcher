@@ -92,8 +92,12 @@ Runs purely on the Python Standard Library (no installation required). Ideal for
 If you use [Claude Code](https://claude.ai/code) with **Python 3.8+** installed on your system, install the plugin once and run it from any directory — no repository cloning or `pip install` required:
 
 ```
-/plugin install antigravity-patcher --marketplace QNIX-Dev/eligibility-antigravity-patcher
+/plugin marketplace add QNIX-Dev/eligibility-antigravity-patcher
+/plugin install antigravity-patcher@antigravity-patcher
 ```
+
+> [!NOTE]
+> The plugin runs the bundled `manager.py`, so it still needs Python 3.8+ on `PATH` (`python3`/`python` on macOS and Linux, `py -3`/`python` on Windows). If no usable interpreter is found, the skills stop with an install hint instead of running. On macOS, `--macos-disable-library-validation` is never added automatically: the patch skill first tries the normal path and asks for your explicit opt-in only if Library Validation blocks it.
 
 Available commands in any Claude Code session:
 - `/antigravity-patcher:status-antigravity` — check the patch status of all detected targets.
