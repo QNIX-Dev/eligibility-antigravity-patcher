@@ -1040,16 +1040,16 @@ def _gate_write(
 # =============================================================================
 
 # CLI eligibility screen
-# CLI 1.5.28 x64 handleAuthResult.func1: test rcx,rcx ; je ; cmp byte[rcx+8],0 ; jne eligible ;
-# mov rax,rcx ; call IneligibilityFromResult ; copy stack results to +0x98/+0x58.
+# CLI 1.5.30 x64 handleAuthResult.func1: test rcx,rcx ; je ; cmp byte[rcx+8],0 ; jne eligible ;
+# mov rax,rcx ; call IneligibilityFromResult ; copy stack results to +0xa8/+0x60.
 # Repeating test rcx,rcx keeps ZF=0, so jne selects eligible without changing the formatter.
 CLI_GATE_X64 = Gate(
     rb"\x48\x85\xc9\x0f\x84....\x80\x79\x08\x00\x0f\x85....\x48\x89\xc8\xe8...."
-    rb"\x48\x8b\x0c\x24\x48\x89\x8c\x24\x98\x00\x00\x00"
-    rb"\x48\x8b\x4c\x24\x08\x48\x89\x4c\x24\x58",
+    rb"\x48\x8b\x0c\x24\x48\x89\x8c\x24\xa8\x00\x00\x00"
+    rb"\x48\x8b\x4c\x24\x08\x48\x89\x4c\x24\x60",
     rb"\x48\x85\xc9\x0f\x84....\x48\x85\xc9\x90\x0f\x85....\x48\x89\xc8\xe8...."
-    rb"\x48\x8b\x0c\x24\x48\x89\x8c\x24\x98\x00\x00\x00"
-    rb"\x48\x8b\x4c\x24\x08\x48\x89\x4c\x24\x58",
+    rb"\x48\x8b\x0c\x24\x48\x89\x8c\x24\xa8\x00\x00\x00"
+    rb"\x48\x8b\x4c\x24\x08\x48\x89\x4c\x24\x60",
     b"\x48\x85\xc9\x90",
     offset=9,
     desc="eligibility screen off (x64)",
