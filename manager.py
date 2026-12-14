@@ -84,8 +84,7 @@ _MACHINE_ARCH_MAP: dict[int, str] = {
 }
 
 RangeList = tuple[tuple[int, int], ...]
-StatusResult = tuple[str, None]
-StatusFunc = Callable[[str], StatusResult]
+StatusFunc = Callable[[str], str]
 
 
 def _say(tag: str, message: str) -> None:
@@ -184,14 +183,10 @@ def _files_equal(first: str, second: str) -> bool:
                 return True
 
 
-def _binary_gates() -> tuple[MultiGate, ...]:
-    return (CLI_GATE, MANAGER_GATE, EXTENSION_GATE)
-
-
 def _unique_binary_gates() -> tuple[MultiGate, ...]:
     seen: set[tuple[Any, ...]] = set()
     unique: list[MultiGate] = []
-    for gate in _binary_gates():
+    for gate in (CLI_GATE, MANAGER_GATE, EXTENSION_GATE):
         key = gate.gates
         if key not in seen:
             seen.add(key)
@@ -337,14 +332,14 @@ def restore_file(path: str, status: StatusFunc | None = None) -> bool:
         return False
     if status:
         try:
-            if status(backup_path)[0] != "unpatched":
+            if status(backup_path) != "unpatched":
                 warn("backup is not a recognized clean build — refusing to restore")
                 return False
         except Exception as exc:
             warn(f"couldn't validate backup: {exc}")
             return False
     _copy_binary(backup_path, path)
-    if status and status(path)[0] != "unpatched":
+    if status and status(path) != "unpatched":
         warn("restore verification failed")
         return False
     ok(f"restored {os.path.basename(path)}")
@@ -558,11 +553,6 @@ def executable_info(path: str) -> tuple[RangeList, str | None]:
     return ranges, arch
 
 
-def executable_ranges(path: str) -> RangeList:
-    """Return executable file ranges for PE, ELF, or Mach-O."""
-    return executable_info(path)[0]
-
-
 # =============================================================================
 # Installation Discovery
 # =============================================================================
@@ -702,15 +692,11 @@ class SignatureAmbiguous(LookupError):
     """Raised when multiple or mixed signatures prevent safe patching."""
 
 
-AcceptFunc = Callable[[bytes | mmap.mmap, re.Match[bytes], int, int], bool]
-
-
 def _unique_match(
     pattern: re.Pattern[bytes],
     data: bytes | mmap.mmap,
     ranges: RangeList,
     label: str,
-    accept: AcceptFunc | None = None,
 ) -> re.Match[bytes] | None:
     found: re.Match[bytes] | None = None
     for start, end in ranges:
@@ -720,9 +706,6 @@ def _unique_match(
             if not match:
                 break
             next_pos = max(match.end(), match.start() + 1)
-            if accept is not None and not accept(data, match, start, end):
-                pos = next_pos
-                continue
             if found is not None:
                 raise SignatureAmbiguous(f"{label} signature is not unique — refusing to guess")
             found = match
@@ -869,7 +852,7 @@ def _elf_binary_layout(data: bytes | mmap.mmap) -> _BinaryLayout | None:
         shstr_end = min(shstr_off + shstr_size, size)
         for i in range(e_shnum):
             sh = e_shoff + i * e_shentsize
-            sh_name, sh_type, _, sh_addr, sh_offset, sh_size = struct.unpack_from("<IIQQQQ", data, sh)
+            sh_name, sh_type, _, _, sh_offset, sh_size = struct.unpack_from("<IIQQQQ", data, sh)
             if sh_type == 8 or not sh_size:  # SHT_NOBITS
                 continue
             end = min(sh_offset + sh_size, size)
@@ -1024,7 +1007,6 @@ class _GoPclntab:
         self.nfunc = nfunc
         self.text_start = text_start
         self.funcname_off = funcname_off
-        self.cu_off = cu_off
         self.pcln_table_off = pcln_table_off
         self.fn_start = pcln_off + funcname_off
         self.fn_end = pcln_off + cu_off
@@ -1258,7 +1240,6 @@ class Gate:
         offset: int = 0,
         desc: str = "",
         arch: str | None = None,
-        accept: AcceptFunc | None = None,
     ) -> None:
         self.sig = re.compile(sig, re.S)
         self.patched = re.compile(patched, re.S)
@@ -1266,15 +1247,14 @@ class Gate:
         self.offset = offset
         self.desc = desc
         self.arch = arch
-        self.accept = accept
 
     def find(
         self, data: bytes | mmap.mmap, ranges: RangeList | None = None
     ) -> tuple[str, int]:
         """Return state and write offset for one unambiguous signature."""
         search_ranges = ranges or ((0, len(data)),)
-        original = _unique_match(self.sig, data, search_ranges, "unpatched gate", self.accept)
-        patched = _unique_match(self.patched, data, search_ranges, "patched gate", self.accept)
+        original = _unique_match(self.sig, data, search_ranges, "unpatched gate")
+        patched = _unique_match(self.patched, data, search_ranges, "patched gate")
         if original and patched:
             raise SignatureAmbiguous("both patched and unpatched gate signatures are present")
         if patched:
@@ -1298,9 +1278,8 @@ class Gate:
 class MultiGate:
     """Select one architecture-specific gate."""
 
-    def __init__(self, *gates: Gate | GoGate, desc: str = "") -> None:
+    def __init__(self, *gates: Gate | GoGate) -> None:
         self.gates = gates
-        self.desc = desc
 
     def resolve(
         self,
@@ -1458,20 +1437,19 @@ def _cli_binary_path(path: str) -> str:
     return path
 
 
-def gate_status(path: str, gate: Gate | GoGate | MultiGate) -> StatusResult:
+def gate_status(path: str, gate: Gate | GoGate | MultiGate) -> str:
     try:
         wrapper_status = _wrapper_status(path)
         if wrapper_status:
-            return (wrapper_status, None)
+            return wrapper_status
         ranges, arch = executable_info(path)
         with mapped(path) as data:
-            return (gate.resolve(data, ranges, arch)[0], None)
+            return gate.resolve(data, ranges, arch)[0]
     except (LookupError, OSError, ValueError):
-        return ("unknown", None)
+        return "unknown"
 
 
-def gate_patch(path: str, gate: Gate | GoGate | MultiGate, app: str, fname: str = "") -> bool:
-    del fname  # Kept in signature for caller/test compatibility.
+def gate_patch(path: str, gate: Gate | GoGate | MultiGate, app: str) -> bool:
     if sys.platform == "darwin":
         path = os.path.realpath(path)
     wrapper_status = _wrapper_status(path)
@@ -1791,7 +1769,7 @@ CLI_GATE_ARM64 = GoGate(
     desc="eligibility screen off (arm64)",
     arch="arm64",
 )
-CLI_GATE = MultiGate(CLI_GATE_X64, CLI_GATE_ARM64, desc="eligibility screen off")
+CLI_GATE = MultiGate(CLI_GATE_X64, CLI_GATE_ARM64)
 
 
 def cli_default_paths() -> list[str]:
@@ -1984,14 +1962,10 @@ MANAGER_GATE_ARM64 = GoGate(
     desc="hasValidAuth=true (arm64)",
     arch="arm64",
 )
-MANAGER_GATE = MultiGate(MANAGER_GATE_X64, MANAGER_GATE_ARM64, desc="hasValidAuth=true")
+MANAGER_GATE = MultiGate(MANAGER_GATE_X64, MANAGER_GATE_ARM64)
 
 # Extension shares authclient.(*PersonalAuthValidator).Validate with Manager.
-EXTENSION_GATE = MultiGate(
-    MANAGER_GATE_X64,
-    MANAGER_GATE_ARM64,
-    desc="hub hasValidAuth=true",
-)
+EXTENSION_GATE = MultiGate(MANAGER_GATE_X64, MANAGER_GATE_ARM64)
 
 
 def extension_default_paths() -> list[str]:
@@ -2041,12 +2015,12 @@ def _ide_gate_state(data: bytes | mmap.mmap) -> str:
     raise SignatureNotFound("IDE auth-gate pattern not found (unsupported version?)")
 
 
-def ide_status(path: str) -> StatusResult:
+def ide_status(path: str) -> str:
     try:
         with mapped(path) as data:
-            return (_ide_gate_state(data), None)
+            return _ide_gate_state(data)
     except (LookupError, OSError, ValueError):
-        return ("unknown", None)
+        return "unknown"
 
 
 def _ide_cache_dirs() -> list[str]:
@@ -2862,7 +2836,6 @@ def _collect_usage(
         result: dict[str, Any] = {
             "groups": [],
             "error": None,
-            "checked_at": time.time(),
             "fingerprint": _usage_fingerprint(safe_bundle),
         }
         try:
@@ -2879,21 +2852,23 @@ def _collect_usage(
         return dict(pool.map(fetch, profiles.items()))
 
 
-def _usage_cells(
-    bucket: dict[str, Any] | None, now: float, compact: bool = False
-) -> tuple[str, str]:
+def _usage_quota_label(bucket: dict[str, Any] | None, compact: bool = False) -> str:
     if bucket is None:
-        return "no data", "not reported"
+        return "no data"
     fraction = bucket["fraction"]
     if bucket["disabled"]:
-        quota = "unavailable"
-    elif fraction is None:
-        quota = "no data"
-    elif fraction == 0:
-        quota = "0% [RATE-LIMITED]"
-    else:
-        quota = f"{fraction * 100:.1f}%"
+        return "unavailable"
+    if fraction is None:
+        return "no data"
+    if fraction == 0:
+        return "0% (limited)" if compact else "0% [RATE-LIMITED]"
+    return f"{fraction * 100:.1f}%"
 
+
+def _usage_cells(bucket: dict[str, Any] | None, now: float) -> tuple[str, str]:
+    quota = _usage_quota_label(bucket)
+    if bucket is None:
+        return quota, "not reported"
     reset = bucket["reset"]
     if reset is None:
         return quota, "not reported"
@@ -2912,8 +2887,6 @@ def _usage_cells(
         dt = datetime.datetime.fromtimestamp(reset, datetime.timezone.utc).astimezone()
     except (ValueError, OverflowError, OSError):
         return quota, "not reported"
-    if compact:
-        return quota.replace("[RATE-LIMITED]", "(limited)"), f"{timer}\n{dt:%m-%d %H:%M}"
     local = dt.strftime("%Y-%m-%d %H:%M %z")
     return quota, f"{timer} ({local})"
 
@@ -3586,15 +3559,13 @@ SPEC: dict[str, dict[str, Any]] = {
         "name": "Antigravity CLI",
         "find": cli_default_paths,
         "status": functools.partial(gate_status, gate=CLI_GATE),
-        "patch": functools.partial(gate_patch, gate=CLI_GATE, app="CLI", fname=_bin("agy")),
+        "patch": functools.partial(gate_patch, gate=CLI_GATE, app="CLI"),
     },
     "manager": {
         "name": "Antigravity Manager",
         "find": manager_default_bins,
         "status": functools.partial(gate_status, gate=MANAGER_GATE),
-        "patch": functools.partial(
-            gate_patch, gate=MANAGER_GATE, app="Manager", fname=_bin("language_server")
-        ),
+        "patch": functools.partial(gate_patch, gate=MANAGER_GATE, app="Manager"),
     },
     "ide": {
         "name": "Antigravity IDE",
@@ -3606,9 +3577,7 @@ SPEC: dict[str, dict[str, Any]] = {
         "name": "Antigravity IDE Extension",
         "find": extension_default_paths,
         "status": functools.partial(gate_status, gate=EXTENSION_GATE),
-        "patch": functools.partial(
-            gate_patch, gate=EXTENSION_GATE, app="IDE Extension", fname=_bin("agy")
-        ),
+        "patch": functools.partial(gate_patch, gate=EXTENSION_GATE, app="IDE Extension"),
     },
 }
 
@@ -3779,7 +3748,7 @@ def _mac_bundle_patch_states(app: str) -> dict[str, tuple[str, str]]:
     for target, path in candidates.items():
         if os.path.isfile(path):
             try:
-                states[target] = (SPEC[target]["status"](path)[0], path)
+                states[target] = (SPEC[target]["status"](path), path)
             except Exception:
                 states[target] = ("unknown", path)
     return states
@@ -3787,8 +3756,6 @@ def _mac_bundle_patch_states(app: str) -> dict[str, tuple[str, str]]:
 
 def _mac_prepare_signature_backup(app: str) -> str:
     backup = app + MAC_SIGNATURE_BAK
-    states = _mac_bundle_patch_states(app)
-    clean = bool(states) and all(state == "unpatched" for state, _ in states.values())
     if sys.platform == "darwin":
         verify = _mac_command(
             ["/usr/bin/codesign", "--verify", "--deep", "--strict", "--verbose=2", app],
@@ -3797,6 +3764,9 @@ def _mac_prepare_signature_backup(app: str) -> str:
         display = _mac_command(["/usr/bin/codesign", "-d", "--verbose=2", app], check=False)
         details = (display.stdout + display.stderr).lower()
         clean = verify.returncode == 0 and "signature=adhoc" not in details
+    else:
+        states = _mac_bundle_patch_states(app)
+        clean = bool(states) and all(state == "unpatched" for state, _ in states.values())
     if os.path.isdir(backup) and not clean:
         _mac_validate_signature_snapshot(backup, app)
         return backup
@@ -4167,12 +4137,12 @@ def _mac_run_patch(
             rc = 1
             continue
         try:
-            before = spec["status"](path)[0]
+            before = spec["status"](path)
             if not spec["patch"](path):
                 rc = 1
                 continue
             successful[target] = path
-            if before == "unpatched" and spec["status"](path)[0] == "patched":
+            if before == "unpatched" and spec["status"](path) == "patched":
                 changed.append((target, path))
         except Exception as exc:
             warn(f"error: {exc}")
@@ -4258,7 +4228,7 @@ def _mac_run_restore_impl(
             rc = 1
             continue
         try:
-            if spec["status"](path)[0] == "patched":
+            if spec["status"](path) == "patched":
                 if app and profiles.get(app):
                     saved = os.path.join(temp, str(len(previous)))
                     _copy_binary(path, saved)
@@ -4327,13 +4297,13 @@ def run(
         print(f"  target: {path}")
         try:
             if action == "status":
-                status_label, _ = spec["status"](path)
+                status_label = spec["status"](path)
                 ok(f"status: {status_label}")
             elif action == "patch":
                 if not spec["patch"](path):
                     rc = 1
             elif action == "restore":
-                if spec["status"](path)[0] == "patched":
+                if spec["status"](path) == "patched":
                     if not restore_file(path, spec["status"]):
                         rc = 1
                 else:
@@ -4348,14 +4318,9 @@ def _status_of(target: str, path: str | None) -> str:
     if not path:
         return "not found"
     try:
-        return SPEC[target]["status"](path)[0]
+        return SPEC[target]["status"](path)
     except Exception:
         return "error"
-
-
-def state(target: str, overrides: dict[str, str | None] | None = None) -> tuple[str | None, str]:
-    path = resolve(target, (overrides or {}).get(target))
-    return path, _status_of(target, path)
 
 
 def scan(overrides: dict[str, str | None]) -> tuple[dict[str, str | None], dict[str, str]]:
@@ -4459,7 +4424,6 @@ def _render_usage(
 
     if not results:
         return
-    now = time.time()
     group_names = list(
         dict.fromkeys(
             group["name"] for result in results.values() for group in result["groups"]
@@ -4484,7 +4448,7 @@ def _render_usage(
                 if idx:
                     cell.append(" / ")
                 bucket = group["windows"][window] if group is not None else None
-                quota = _usage_cells(bucket, now, compact=True)[0]
+                quota = _usage_quota_label(bucket, compact=True)
                 fraction = (
                     bucket["fraction"]
                     if bucket is not None and not bucket["disabled"]
@@ -4587,7 +4551,7 @@ def _accounts_submenu(
         return profiles, quota_profiles, current
 
     while True:
-        _clear_tui(console)
+        console.clear()
         try:
             profiles, quota_profiles, current = _tui_run(console, "Loading accounts…", load_profiles)
             names = list(profiles)
@@ -4634,7 +4598,7 @@ def _accounts_submenu(
         )
         if action in (None, "back"):
             return
-        _clear_tui(console)
+        console.clear()
         console.rule(f"[bold cyan]{action}[/]")
 
         if action == "usage":
@@ -4685,7 +4649,7 @@ def _accounts_menu(
 
     if sys.platform == "darwin":
         while True:
-            _clear_tui(console)
+            console.clear()
             action = _tui_ask(
                 console,
                 questionary.select(
@@ -4719,7 +4683,7 @@ def _accounts_menu(
         return
     usage_by_target = {} if usage is None else usage
     while True:
-        _clear_tui(console)
+        console.clear()
         action = _tui_ask(
             console,
             questionary.select(
@@ -5010,35 +4974,23 @@ class _TuiAskSession:
 
 
 def _tui_ask(
-    console: Any,
+    console: _TuiDisplay,
     question: Any,
     operations: dict[str, tuple[str, Callable[[], Any]]] | None = None,
 ) -> Any:
-    ops = operations or {}
-    if not isinstance(console, _TuiDisplay):
-        answer = question.ask()
-        if ops and answer in ops:
-            message, callback = ops[answer]
-            with console.status(message):
-                callback()
-        return answer
-    return _TuiAskSession(console, question, ops).run()
+    return _TuiAskSession(console, question, operations or {}).run()
 
 
 @contextlib.contextmanager
-def _tui_output(console: Any) -> Iterator[None]:
+def _tui_output(console: _TuiDisplay) -> Iterator[None]:
     """Keep scriptable commands' ordinary print output in the menu screen."""
-    if not isinstance(console, _TuiDisplay):
-        yield
-        return
-    import io
     from rich.text import Text
 
-    class LogStream(io.StringIO):
-        pending = ""
+    class LogStream:
+        def __init__(self) -> None:
+            self.pending = ""
 
         def write(self, value: str) -> int:
-            count = super().write(value)
             self.pending += value
             if "\n" in self.pending:
                 lines, self.pending = self.pending.rsplit("\n", 1)
@@ -5046,7 +4998,7 @@ def _tui_output(console: Any) -> Iterator[None]:
                 for line in lines.split("\n"):
                     console.print(Text.from_ansi(line))
                 console.follow_tail = True
-            return count
+            return len(value)
 
         def flush(self) -> None:
             if self.pending:
@@ -5062,11 +5014,10 @@ def _tui_output(console: Any) -> Iterator[None]:
         buffer.flush()
 
 
-def _tui_run(console: Any, message: str, callback: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+def _tui_run(
+    console: _TuiDisplay, message: str, callback: Callable[..., Any], *args: Any, **kwargs: Any
+) -> Any:
     """Run any operation inside the same UI, retaining live output and resize."""
-    if not isinstance(console, _TuiDisplay):
-        with console.status(message):
-            return callback(*args, **kwargs)
     import questionary
 
     results: list[Any] = []
@@ -5125,19 +5076,6 @@ def _tui_console() -> Iterator[_TuiDisplay]:
             kernel.SetConsoleMode(handle, saved_mode)
 
 
-def _clear_tui(console: Any) -> None:
-    if isinstance(console, _TuiDisplay):
-        console.clear()
-        return
-    if os.name == "nt" and console.legacy_windows is True:
-        # Classic consoles without VT still need an actual Win32 screen erase.
-        from prompt_toolkit.shortcuts import clear
-
-        clear()
-    else:
-        console.clear()
-
-
 def interactive(
     overrides: dict[str, str | None], macos_disable_library_validation: bool = False
 ) -> int:
@@ -5146,7 +5084,7 @@ def interactive(
 
 
 def _interactive(
-    console: Any,
+    console: _TuiDisplay,
     overrides: dict[str, str | None],
     macos_disable_library_validation: bool = False,
 ) -> int:
@@ -5192,7 +5130,7 @@ def _interactive(
     ])
 
     while True:
-        _clear_tui(console)
+        console.clear()
         _render(console, paths, status)
         for target_type, label in (("cli-manager", "CLI + Manager + Extension"), ("ide", "IDE")):
             _render_usage(console, usage.get(target_type, {}), label)
@@ -5212,7 +5150,7 @@ def _interactive(
             _accounts_menu(console, qs, usage, overrides=overrides)
             continue
 
-        _clear_tui(console)
+        console.clear()
         console.rule(f"[bold cyan]{action}[/]")
         opts = []
         for target in TARGETS:

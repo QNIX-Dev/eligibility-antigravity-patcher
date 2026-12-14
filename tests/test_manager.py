@@ -312,12 +312,12 @@ class SignatureAndFormatTests(unittest.TestCase):
         for fmt, arch, build in builders:
             cli_funcs, cli_code, cli_rel, cli_fix = _go_cli_fixture(arch)
             val_funcs, val_code, val_rel, val_fix = _go_validator_fixture(arch)
-            for multi, funcs, code, rel, expected_fix in (
-                (manager.CLI_GATE, cli_funcs, cli_code, cli_rel, cli_fix),
-                (manager.MANAGER_GATE, val_funcs, val_code, val_rel, val_fix),
-                (manager.EXTENSION_GATE, val_funcs, val_code, val_rel, val_fix),
+            for target_name, multi, funcs, code, rel, expected_fix in (
+                ("cli", manager.CLI_GATE, cli_funcs, cli_code, cli_rel, cli_fix),
+                ("manager", manager.MANAGER_GATE, val_funcs, val_code, val_rel, val_fix),
+                ("extension", manager.EXTENSION_GATE, val_funcs, val_code, val_rel, val_fix),
             ):
-                with self.subTest(fmt=fmt, arch=arch, target=multi.desc):
+                with self.subTest(fmt=fmt, arch=arch, target=target_name):
                     img, text_off = build(funcs, code)
                     off = text_off + rel
                     state, got_off, spec = multi.resolve(img, ((text_off, text_off + len(code)),), arch=arch)
@@ -406,12 +406,12 @@ class SignatureAndFormatTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "fixture.exe")
             _write(path, _minimal_pe(code=b"safe", data=b"ORIG"))
-            self.assertEqual(manager.gate_status(path, gate)[0], "unknown")
+            self.assertEqual(manager.gate_status(path, gate), "unknown")
             _write(path, _minimal_pe(code=b"ORIG", data=b"ORIG"))
-            self.assertEqual(manager.gate_status(path, gate)[0], "unpatched")
+            self.assertEqual(manager.gate_status(path, gate), "unpatched")
             for machine in (0x8664, 0xAA64):
                 _write(path, _minimal_pe(code=b"X64--ARM", machine=machine))
-                self.assertEqual(manager.gate_status(path, multi)[0], "unpatched")
+                self.assertEqual(manager.gate_status(path, multi), "unpatched")
 
 
 class CliAndWrapperTests(unittest.TestCase):
@@ -470,7 +470,7 @@ class CliAndWrapperTests(unittest.TestCase):
                             f'exec "{brew_shell}" "$@"; exit 0', 'exec "$(touch sentinel)" "$@"', 'exit 0'):
                     _write(brew_wrapper, f"#!/bin/bash\n{bad}\n".encode())
                     self.assertEqual(manager.resolve("cli", brew_wrapper), brew_wrapper)
-                    self.assertEqual(manager.gate_status(brew_wrapper, manager.CLI_GATE)[0],
+                    self.assertEqual(manager.gate_status(brew_wrapper, manager.CLI_GATE),
                                      manager.HOMEBREW_WRAPPER_STATUS)
 
             # Linux distro shell wrapper (CachyOS-style) resolution, patch/restore & blocking
@@ -485,6 +485,7 @@ class CliAndWrapperTests(unittest.TestCase):
             _write(lin_script, b"#!/bin/sh\nexit 0\n")
             lin_shell = lin_bin.replace(os.sep, "/")
             lin_cli = dict(manager.SPEC["cli"], find=lambda: [lin_wrapper])
+            cli_state = lambda: (p := manager.resolve("cli", None), manager._status_of("cli", p))
             with mock.patch.object(manager.sys, "platform", "linux"):
                 for script in (
                     f'#!/bin/sh\nexport AGY_CLI_DISABLE_AUTO_UPDATE=1\nexec "{lin_shell}" "$@"\n',
@@ -493,11 +494,11 @@ class CliAndWrapperTests(unittest.TestCase):
                     src = script.encode()
                     _write(lin_wrapper, src)
                     with mock.patch.dict(manager.SPEC, {"cli": lin_cli}), contextlib.redirect_stdout(io.StringIO()):
-                        self.assertEqual(manager.state("cli"), (os.path.realpath(lin_bin), "unpatched"))
+                        self.assertEqual(cli_state(), (os.path.realpath(lin_bin), "unpatched"))
                         self.assertEqual(manager.run("patch", ["cli"], {}), 0)
-                        self.assertEqual(manager.state("cli"), (os.path.realpath(lin_bin), "patched"))
+                        self.assertEqual(cli_state(), (os.path.realpath(lin_bin), "patched"))
                         self.assertEqual(manager.run("restore", ["cli"], {}), 0)
-                        self.assertEqual(manager.state("cli"), (os.path.realpath(lin_bin), "unpatched"))
+                        self.assertEqual(cli_state(), (os.path.realpath(lin_bin), "unpatched"))
                     with open(lin_wrapper, "rb") as f:
                         self.assertEqual(f.read(), src)
                     with open(lin_bin, "rb") as f:
@@ -507,7 +508,7 @@ class CliAndWrapperTests(unittest.TestCase):
                             'export X=$(id)\nexec "' + lin_shell + '" "$@"', 'exec "$AGY_BINARY" "$@"', 'exit 0'):
                     _write(lin_wrapper, f"#!/bin/sh\n{bad}\n".encode())
                     self.assertEqual(manager.resolve("cli", lin_wrapper), lin_wrapper)
-                    self.assertEqual(manager.gate_status(lin_wrapper, manager.CLI_GATE)[0],
+                    self.assertEqual(manager.gate_status(lin_wrapper, manager.CLI_GATE),
                                      manager.SHELL_WRAPPER_STATUS)
 
             # Both platforms block read-only unrecognized wrappers before write probe, backup, or signing
@@ -528,7 +529,7 @@ class CliAndWrapperTests(unittest.TestCase):
                               mock.patch.object(manager, "make_backup") as backup,
                               mock.patch.object(manager, "_mac_sign_transaction") as sign,
                               contextlib.redirect_stdout(io.StringIO()) as out):
-                            self.assertEqual(manager.state("cli"), (entry, status_text))
+                            self.assertEqual(cli_state(), (entry, status_text))
                             self.assertEqual(manager.run("status", ["cli"], {}), 0)
                             self.assertEqual(manager.run("patch", ["cli"], {}), 1)
                         self.assertIn(f"status: {status_text}", out.getvalue())
@@ -560,9 +561,9 @@ class TransactionAndBackupTests(unittest.TestCase):
             path = os.path.join(tmp, "fixture.exe")
             original = _minimal_pe(code=b"ORIG")
             _write(path, original)
-            self.assertTrue(manager.gate_patch(path, gate, "Fixture", "fixture.exe"))
-            self.assertEqual(status(path)[0], "patched")
-            self.assertTrue(manager.gate_patch(path, gate, "Fixture", "fixture.exe"))
+            self.assertTrue(manager.gate_patch(path, gate, "Fixture"))
+            self.assertEqual(status(path), "patched")
+            self.assertTrue(manager.gate_patch(path, gate, "Fixture"))
             self.assertTrue(manager.restore_file(path, status))
             with open(path, "rb") as f:
                 self.assertEqual(f.read(), original)
@@ -583,7 +584,7 @@ class TransactionAndBackupTests(unittest.TestCase):
                 with self.subTest(rollback=plat), mock.patch.object(manager.sys, "platform", plat), mapping:
                     p2 = os.path.join(tmp, f"rb_{plat}.exe")
                     _write(p2, original)
-                    self.assertFalse(manager.gate_patch(p2, bad_gate, "Fixture", "fixture.exe"))
+                    self.assertFalse(manager.gate_patch(p2, bad_gate, "Fixture"))
                     with open(p2, "rb") as f:
                         self.assertEqual(f.read(), original)
 
@@ -593,7 +594,7 @@ class TransactionAndBackupTests(unittest.TestCase):
             _write(ide_path, ide_src)
             with mock.patch.object(manager, "_ide_cache_dirs", return_value=[]):
                 self.assertTrue(manager.ide_patch(ide_path))
-                self.assertEqual(manager.ide_status(ide_path)[0], "patched")
+                self.assertEqual(manager.ide_status(ide_path), "patched")
                 self.assertTrue(manager.ide_patch(ide_path))
                 self.assertTrue(manager.restore_file(ide_path, manager.ide_status))
             with open(ide_path, "rb") as f:
@@ -614,12 +615,12 @@ class TransactionAndBackupTests(unittest.TestCase):
                     args = ["--path-cli", path, "--path-extension", path]
                     self.assertEqual(manager.main(["patch", *order, *args]), 0)
                     for target in order:
-                        self.assertEqual(manager.SPEC[target]["status"](path)[0], "patched")
+                        self.assertEqual(manager.SPEC[target]["status"](path), "patched")
                     with open(path + manager.BAK, "rb") as f:
                         self.assertEqual(f.read(), original)
                     self.assertEqual(manager.main(["restore", order[0], *args]), 0)
                     for target in order:
-                        self.assertEqual(manager.SPEC[target]["status"](path)[0], "unpatched")
+                        self.assertEqual(manager.SPEC[target]["status"](path), "unpatched")
                     with open(path, "rb") as f:
                         self.assertEqual(f.read(), original)
 
@@ -727,7 +728,7 @@ class TransactionAndBackupTests(unittest.TestCase):
                 with (self.subTest(err=msg), contextlib.redirect_stdout(io.StringIO()) as out,
                       mock.patch("builtins.open", side_effect=err),
                       mock.patch.object(manager, "make_backup") as backup):
-                    self.assertFalse(manager.gate_patch(path, gate, "Manager", "language_server"))
+                    self.assertFalse(manager.gate_patch(path, gate, "Manager"))
                 backup.assert_not_called()
                 self.assertIn(msg, out.getvalue())
                 self.assertEqual("close Manager" in out.getvalue(), in_use)
@@ -739,7 +740,7 @@ class TransactionAndBackupTests(unittest.TestCase):
               mock.patch.object(manager.tempfile, "mkstemp", side_effect=PermissionError(errno.EPERM, "dir denied")),
               mock.patch.object(manager, "make_backup") as backup,
               contextlib.redirect_stdout(io.StringIO()) as out):
-            self.assertFalse(manager.gate_patch("/Applications/Fixture.app/Contents/MacOS/fixture", gate, "Fixture", "f"))
+            self.assertFalse(manager.gate_patch("/Applications/Fixture.app/Contents/MacOS/fixture", gate, "Fixture"))
         backup.assert_not_called()
         self.assertIn("Privacy & Security > App Management", out.getvalue())
         self.assertIn("sudo does not grant", out.getvalue())
@@ -767,11 +768,11 @@ class TransactionAndBackupTests(unittest.TestCase):
 
             inode = os.stat(path).st_ino
             with mock.patch("builtins.open", side_effect=deny_write):
-                self.assertTrue(manager.gate_patch(target, gate, "Fixture", "language_server"))
-                self.assertEqual(status(target)[0], "patched")
+                self.assertTrue(manager.gate_patch(target, gate, "Fixture"))
+                self.assertEqual(status(target), "patched")
                 self.assertNotEqual(os.stat(path).st_ino, inode)
                 self.assertTrue(manager.restore_file(target, status))
-                self.assertEqual(status(target)[0], "unpatched")
+                self.assertEqual(status(target), "unpatched")
             if linked:
                 self.assertTrue(os.path.islink(link))
             with open(path, "rb") as f:
@@ -780,7 +781,7 @@ class TransactionAndBackupTests(unittest.TestCase):
             # Staging/replace failure preserves original inode and leaves no temp files
             inode2 = os.stat(path).st_ino
             with mock.patch.object(manager.os, "replace", side_effect=PermissionError(errno.EPERM, "denied")):
-                self.assertFalse(manager.gate_patch(path, gate, "Fixture", "language_server"))
+                self.assertFalse(manager.gate_patch(path, gate, "Fixture"))
             self.assertEqual(os.stat(path).st_ino, inode2)
             self.assertFalse(any(n.startswith(".agy-write-") for n in os.listdir(tmp)))
 
@@ -851,7 +852,7 @@ class MacCodeSigningTests(unittest.TestCase):
                     rc = manager.main(["--macos-disable-library-validation", "--path-ide", main_js, "patch", "ide"])
                     self.assertEqual(rc, 0 if failure is None else 1)
                     if failure is None:
-                        self.assertEqual(manager.ide_status(main_js)[0], "patched")
+                        self.assertEqual(manager.ide_status(main_js), "patched")
                         self.assertEqual(manager.main(["--path-ide", main_js, "restore", "ide"]), 0)
                 for p, digest in originals.items():
                     self.assertEqual(manager._mac_entry_digest(p), digest)
@@ -899,7 +900,7 @@ class MacCodeSigningTests(unittest.TestCase):
             gate = manager.Gate(b"ORIG", b"DONE", b"DONE")
             spec = {"name": "CLI", "find": lambda: [],
                     "status": lambda p: manager.gate_status(p, gate),
-                    "patch": lambda p: manager.gate_patch(p, gate, "CLI", "agy")}
+                    "patch": lambda p: manager.gate_patch(p, gate, "CLI")}
             orig_agy = _minimal_macho(code=b"ORIG")
             _write(agy, orig_agy)
             with (mock.patch.dict(manager.SPEC, {"cli": spec}),
@@ -1114,7 +1115,7 @@ class DesktopProfileTests(unittest.TestCase):
                 self.assertEqual(manager.run("restore", ["manager"], {"manager": copied}), 0)
                 sign.assert_called_once_with({"manager": copied})
                 vendor_restore.assert_not_called()
-            self.assertEqual(manager.gate_status(copied, manager.MANAGER_GATE)[0], "unpatched")
+            self.assertEqual(manager.gate_status(copied, manager.MANAGER_GATE), "unpatched")
             manager._desktop_namespace_credentials(copied, profile, check_only=True)
 
             # Unsafe external backup is refused on restore
