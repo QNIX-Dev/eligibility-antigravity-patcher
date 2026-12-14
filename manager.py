@@ -28,7 +28,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Callable, Iterator, Sequence
+from typing import Any, Callable, Iterator, NamedTuple, Sequence
 from xml.parsers.expat import ExpatError
 
 try:
@@ -188,8 +188,33 @@ def _binary_gates() -> tuple[MultiGate, ...]:
     return (CLI_GATE, MANAGER_GATE, EXTENSION_GATE)
 
 
+def _unique_binary_gates() -> tuple[MultiGate, ...]:
+    seen: set[tuple[Any, ...]] = set()
+    unique: list[MultiGate] = []
+    for gate in _binary_gates():
+        key = gate.gates
+        if key not in seen:
+            seen.add(key)
+            unique.append(gate)
+    return tuple(unique)
+
+
 def _has_any_binary_patch(path: str) -> bool:
-    return any(gate_status(path, gate)[0] == "patched" for gate in _binary_gates())
+    try:
+        if _wrapper_status(path):
+            return False
+        ranges, arch = executable_info(path)
+        with mapped(path) as data:
+            pcln_cache: dict[str, _GoPclntab | None] = {}
+            for gate in _unique_binary_gates():
+                try:
+                    if gate.resolve(data, ranges, arch, pcln_cache=pcln_cache)[0] == "patched":
+                        return True
+                except SignatureNotFound:
+                    continue
+        return False
+    except (LookupError, OSError, ValueError):
+        return False
 
 
 def _binary_backup_matches(path: str, bak: str) -> bool:
@@ -201,17 +226,21 @@ def _binary_backup_matches(path: str, bak: str) -> bool:
         if arch != current_arch or os.path.getsize(path) != os.path.getsize(bak):
             return False
         with mapped(bak) as saved, mapped(path) as current:
-            for gate in _binary_gates():
+            saved_cache: dict[str, _GoPclntab | None] = {}
+            current_cache: dict[str, _GoPclntab | None] = {}
+            for gate in _unique_binary_gates():
                 try:
-                    state, offset, matched_gate = gate.resolve(saved, ranges, arch)
+                    state, offset, matched_gate = gate.resolve(
+                        saved, ranges, arch, pcln_cache=saved_cache
+                    )
                 except SignatureNotFound:
                     continue
                 if state != "unpatched":
                     return False
                 current_state, current_offset, current_gate = gate.resolve(
-                    current, current_ranges, current_arch
+                    current, current_ranges, current_arch, pcln_cache=current_cache
                 )
-                if current_offset != offset or current_gate is not matched_gate:
+                if current_offset != offset or current_gate != matched_gate:
                     return False
                 if current_state == "patched":
                     replacements.append((offset, matched_gate.fix))
@@ -701,6 +730,523 @@ def _unique_match(
     return found
 
 
+class PatchSpec(NamedTuple):
+    """Concrete byte replacement resolved for one binary gate match."""
+
+    fix: bytes
+    desc: str
+    arch: str | None = None
+
+
+class _BinaryLayout(NamedTuple):
+    """Parsed section/segment layout for Go gopclntab resolution."""
+
+    va_maps: tuple[tuple[int, int, int], ...]
+    text_foff: int | None
+    pcln_candidates: tuple[tuple[int, int], ...]
+    data_ranges: tuple[tuple[int, int], ...]
+    rela_ranges: tuple[tuple[int, int], ...]
+
+    def va_to_foff(self, va: int) -> int | None:
+        for va_start, va_end, file_off in self.va_maps:
+            if va_start <= va < va_end:
+                return file_off + (va - va_start)
+        return None
+
+    def foff_to_va(self, foff: int) -> int | None:
+        for va_start, va_end, file_off in self.va_maps:
+            size = va_end - va_start
+            if file_off <= foff < file_off + size:
+                return va_start + (foff - file_off)
+        return None
+
+
+_GO_PCLNTAB_MAGIC: dict[str, bytes] = {
+    "x64": b"\xf1\xff\xff\xff\x00\x00\x01\x08",
+    "arm64": b"\xf1\xff\xff\xff\x00\x00\x04\x08",
+}
+_PE_PCLN_SECTIONS = (b".gopclntab", b".lrodata", b".rdata", b".rodata")
+_PE_DATA_SECTIONS = (b".go.module", b".noptrdata", b".data")
+_ELF_PCLN_SECTIONS = (b".gopclntab", b".lrodata", b".rodata", b".data.rel.ro")
+_ELF_DATA_SECTIONS = (b".go.module", b".noptrdata", b".data", b".data.rel.ro")
+_MACHO_PCLN_SECTIONS = (b"__gopclntab", b"__lrodata_gopcln", b"__rodata")
+_MACHO_DATA_SECTIONS = (b"__go_module", b"__noptrdata", b"__data")
+
+
+def _prioritize_ranges(
+    items: Sequence[tuple[bytes, int, int]], preferred: Sequence[bytes]
+) -> tuple[tuple[int, int], ...]:
+    order = {name: idx for idx, name in enumerate(preferred)}
+    ranked = sorted(
+        ((order.get(name, len(preferred)), start, end) for name, start, end in items if start < end),
+        key=lambda item: item[0],
+    )
+    return tuple((start, end) for _, start, end in ranked)
+
+
+def _pe_binary_layout(data: bytes | mmap.mmap) -> _BinaryLayout | None:
+    size = len(data)
+    if size < 0x40 or data[:2] != b"MZ":
+        return None
+    pe_off = struct.unpack_from("<I", data, 0x3C)[0]
+    if pe_off + 24 > size or data[pe_off:pe_off + 4] != b"PE\0\0":
+        return None
+    section_count = struct.unpack_from("<H", data, pe_off + 6)[0]
+    opt_size = struct.unpack_from("<H", data, pe_off + 20)[0]
+    opt_off = pe_off + 24
+    if opt_off + opt_size + section_count * 40 > size or opt_size < 32:
+        return None
+    if struct.unpack_from("<H", data, opt_off)[0] != 0x20B:
+        return None
+    image_base = struct.unpack_from("<Q", data, opt_off + 24)[0]
+    sec_off = opt_off + opt_size
+    va_maps: list[tuple[int, int, int]] = []
+    text_foff: int | None = None
+    pcln_items: list[tuple[bytes, int, int]] = []
+    data_items: list[tuple[bytes, int, int]] = []
+    for i in range(section_count):
+        s = sec_off + i * 40
+        name = data[s:s + 8].split(b"\0", 1)[0]
+        _, vaddr, rsize, rptr = struct.unpack_from("<IIII", data, s + 8)
+        chars = struct.unpack_from("<I", data, s + 36)[0]
+        end = min(rptr + rsize, size)
+        if rsize and rptr < end:
+            va_maps.append((image_base + vaddr, image_base + vaddr + (end - rptr), rptr))
+            if name == b".text" or (text_foff is None and (chars & _PE_SCN_MEM_EXECUTE)):
+                text_foff = rptr
+            if name in _PE_PCLN_SECTIONS:
+                pcln_items.append((name, rptr, end))
+            if name in _PE_DATA_SECTIONS:
+                data_items.append((name, rptr, end))
+    return _BinaryLayout(
+        tuple(va_maps),
+        text_foff,
+        _prioritize_ranges(pcln_items, _PE_PCLN_SECTIONS),
+        _prioritize_ranges(data_items, _PE_DATA_SECTIONS),
+        (),
+    )
+
+
+def _elf_binary_layout(data: bytes | mmap.mmap) -> _BinaryLayout | None:
+    size = len(data)
+    if size < 64 or data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
+        return None
+    e_phoff, e_shoff = struct.unpack_from("<QQ", data, 32)
+    e_phentsize, e_phnum, e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHHHH", data, 54)
+    va_maps: list[tuple[int, int, int]] = []
+    text_foff: int | None = None
+    exec_loads: list[tuple[int, int]] = []
+    nonexec_loads: list[tuple[int, int]] = []
+    writable_loads: list[tuple[int, int]] = []
+    if e_phoff and e_phentsize >= 56 and e_phoff + e_phnum * e_phentsize <= size:
+        for i in range(e_phnum):
+            p = e_phoff + i * e_phentsize
+            p_type, p_flags, p_offset, p_vaddr, _, p_filesz = struct.unpack_from("<IIQQQQ", data, p)
+            if p_type != _ELF_PT_LOAD or not p_filesz:
+                continue
+            end = min(p_offset + p_filesz, size)
+            if p_offset < end:
+                va_maps.append((p_vaddr, p_vaddr + (end - p_offset), p_offset))
+                if p_flags & _ELF_PF_X:
+                    exec_loads.append((p_offset, end))
+                else:
+                    nonexec_loads.append((p_offset, end))
+                if p_flags & 2:
+                    writable_loads.append((p_offset, end))
+    pcln_items: list[tuple[bytes, int, int]] = []
+    data_items: list[tuple[bytes, int, int]] = []
+    rela_ranges: list[tuple[int, int]] = []
+    if (
+        e_shoff
+        and e_shnum
+        and e_shentsize >= 64
+        and e_shoff + e_shnum * e_shentsize <= size
+        and e_shstrndx < e_shnum
+    ):
+        shstr_off, shstr_size = struct.unpack_from(
+            "<QQ", data, e_shoff + e_shstrndx * e_shentsize + 24
+        )
+        shstr_end = min(shstr_off + shstr_size, size)
+        for i in range(e_shnum):
+            sh = e_shoff + i * e_shentsize
+            sh_name, sh_type, _, sh_addr, sh_offset, sh_size = struct.unpack_from("<IIQQQQ", data, sh)
+            if sh_type == 8 or not sh_size:  # SHT_NOBITS
+                continue
+            end = min(sh_offset + sh_size, size)
+            if sh_offset >= end:
+                continue
+            name = b""
+            if shstr_off + sh_name < shstr_end:
+                nul = data.find(b"\0", shstr_off + sh_name, shstr_end)
+                name = bytes(data[shstr_off + sh_name:shstr_end if nul == -1 else nul])
+            if name == b".text":
+                text_foff = sh_offset
+            if sh_type == 4:  # SHT_RELA
+                rela_ranges.append((sh_offset, end))
+            if name in _ELF_PCLN_SECTIONS:
+                pcln_items.append((name, sh_offset, end))
+            if name in _ELF_DATA_SECTIONS:
+                data_items.append((name, sh_offset, end))
+    if text_foff is None and exec_loads:
+        text_foff = exec_loads[0][0]
+    pcln_candidates = (
+        _prioritize_ranges(pcln_items, _ELF_PCLN_SECTIONS)
+        if pcln_items
+        else tuple(nonexec_loads + exec_loads)
+    )
+    data_ranges = (
+        _prioritize_ranges(data_items, _ELF_DATA_SECTIONS)
+        if data_items
+        else tuple(writable_loads)
+    )
+    return _BinaryLayout(
+        tuple(va_maps), text_foff, pcln_candidates, data_ranges, tuple(rela_ranges)
+    )
+
+
+def _macho_slice_layout(
+    data: bytes | mmap.mmap, base: int, slice_size: int
+) -> _BinaryLayout | None:
+    end_limit = min(base + slice_size, len(data))
+    if base + 32 > end_limit or data[base:base + 4] != _MACHO_64_MAGICS[0]:
+        return None
+    ncmds = struct.unpack_from("<I", data, base + 16)[0]
+    pos = base + 32
+    va_maps: list[tuple[int, int, int]] = []
+    text_foff: int | None = None
+    pcln_items: list[tuple[bytes, int, int]] = []
+    data_items: list[tuple[bytes, int, int]] = []
+    for _ in range(ncmds):
+        if pos + 8 > end_limit:
+            return None
+        cmd, cmd_size = struct.unpack_from("<II", data, pos)
+        if cmd_size < 8 or pos + cmd_size > end_limit:
+            return None
+        if cmd == _MACHO_LC_SEGMENT_64:
+            nsects = struct.unpack_from("<I", data, pos + 64)[0]
+            if 72 + nsects * 80 > cmd_size:
+                return None
+            spos = pos + 72
+            for _ in range(nsects):
+                sect = bytes(data[spos:spos + 16].split(b"\0", 1)[0])
+                seg = bytes(data[spos + 16:spos + 32].split(b"\0", 1)[0])
+                addr, sec_size, sec_off = struct.unpack_from("<QQI", data, spos + 32)
+                foff = base + sec_off
+                fend = min(foff + sec_size, end_limit)
+                if sec_size and foff < fend:
+                    va_maps.append((addr, addr + (fend - foff), foff))
+                    if (seg, sect) == (b"__TEXT", b"__text"):
+                        text_foff = foff
+                    if sect in _MACHO_PCLN_SECTIONS or seg in (b"__TEXT", b"__DATA_CONST"):
+                        if (seg, sect) != (b"__TEXT", b"__text"):
+                            pcln_items.append((sect, foff, fend))
+                    if sect in _MACHO_DATA_SECTIONS:
+                        data_items.append((sect, foff, fend))
+                spos += 80
+        pos += cmd_size
+    return _BinaryLayout(
+        tuple(va_maps),
+        text_foff,
+        _prioritize_ranges(pcln_items, _MACHO_PCLN_SECTIONS),
+        _prioritize_ranges(data_items, _MACHO_DATA_SECTIONS),
+        (),
+    )
+
+
+def _macho_binary_layout(
+    data: bytes | mmap.mmap, arch: str | None
+) -> _BinaryLayout | None:
+    size = len(data)
+    if size < 32:
+        return None
+    magic = bytes(data[:4])
+    if magic == _MACHO_64_MAGICS[0]:
+        slice_arch = _machine_arch(struct.unpack_from("<I", data, 4)[0])
+        if arch is not None and slice_arch != arch:
+            return None
+        return _macho_slice_layout(data, 0, size)
+    fat = _MACHO_FAT_HEADERS.get(magic)
+    if not fat:
+        return None
+    endian, is_64 = fat
+    count = struct.unpack_from(endian + "I", data, 4)[0]
+    entry_size = 32 if is_64 else 20
+    if 8 + count * entry_size > size:
+        return None
+    matched: list[_BinaryLayout] = []
+    for i in range(count):
+        e = 8 + i * entry_size
+        cputype = struct.unpack_from(endian + "I", data, e)[0]
+        slice_arch = _machine_arch(cputype)
+        if arch is not None and slice_arch != arch:
+            continue
+        off, sz = struct.unpack_from(endian + ("QQ" if is_64 else "II"), data, e + 8)
+        layout = _macho_slice_layout(data, off, sz)
+        if layout is not None:
+            matched.append(layout)
+    if len(matched) > 1:
+        raise SignatureAmbiguous("multiple Mach-O slices matched architecture")
+    return matched[0] if matched else None
+
+
+def _binary_layout(data: bytes | mmap.mmap, arch: str | None) -> _BinaryLayout | None:
+    if len(data) < 4:
+        return None
+    magic = bytes(data[:4])
+    if magic[:2] == b"MZ":
+        return _pe_binary_layout(data)
+    if magic == b"\x7fELF":
+        return _elf_binary_layout(data)
+    if magic in _MACHO_EXECUTABLE_MAGICS:
+        return _macho_binary_layout(data, arch)
+    return None
+
+
+class _GoPclntab:
+    """Fast stdlib parser for Go 1.20+ gopclntab function lookup."""
+
+    def __init__(
+        self,
+        data: bytes | mmap.mmap,
+        layout: _BinaryLayout,
+        pcln_off: int,
+        pcln_end: int,
+        nfunc: int,
+        text_start: int,
+        funcname_off: int,
+        cu_off: int,
+        pcln_table_off: int,
+    ) -> None:
+        self.data = data
+        self.layout = layout
+        self.pcln_off = pcln_off
+        self.pcln_end = pcln_end
+        self.nfunc = nfunc
+        self.text_start = text_start
+        self.funcname_off = funcname_off
+        self.cu_off = cu_off
+        self.pcln_table_off = pcln_table_off
+        self.fn_start = pcln_off + funcname_off
+        self.fn_end = pcln_off + cu_off
+        self.ftab_off = pcln_off + pcln_table_off
+        self.ftab_end = self.ftab_off + (nfunc + 1) * 8
+        self.text_base = self._resolve_text_base()
+        self._cache: dict[bytes, tuple[tuple[str, int, int], ...]] = {}
+
+    @classmethod
+    def _validate_header(
+        cls, data: bytes | mmap.mmap, idx: int, limit: int
+    ) -> tuple[int, int, int, int, int] | None:
+        if idx < 0 or idx + 72 > limit:
+            return None
+        nfunc, _, text_start, fn_off, cu_off, file_off, pctab_off, pcln_off = struct.unpack_from(
+            "<QQQQQQQQ", data, idx + 8
+        )
+        if not (1 <= nfunc <= 10_000_000):
+            return None
+        if not (0x48 <= fn_off < cu_off <= file_off <= pctab_off <= pcln_off):
+            return None
+        ftab_off = idx + pcln_off
+        ftab_end = ftab_off + (nfunc + 1) * 8
+        if ftab_end > limit:
+            return None
+        first_entry = struct.unpack_from("<I", data, ftab_off)[0]
+        last_entry = struct.unpack_from("<I", data, ftab_off + (nfunc - 1) * 8)[0]
+        end_entry = struct.unpack_from("<I", data, ftab_off + nfunc * 8)[0]
+        if first_entry > last_entry or last_entry >= end_entry:
+            return None
+        return nfunc, text_start, fn_off, cu_off, pcln_off
+
+    @classmethod
+    def parse(cls, data: bytes | mmap.mmap, arch: str) -> _GoPclntab | None:
+        magic = _GO_PCLNTAB_MAGIC.get(arch)
+        if not magic:
+            return None
+        layout = _binary_layout(data, arch)
+        if layout is None:
+            return None
+        # Pass 1: O(1) check at start of each candidate section (ELF .lrodata/.gopclntab, Mach-O).
+        for start, end in layout.pcln_candidates:
+            if end - start >= 72 and data[start:start + 8] == magic:
+                hdr = cls._validate_header(data, start, end)
+                if hdr is not None:
+                    return cls(data, layout, start, end, *hdr)
+        # Pass 2: C-speed scan inside candidate sections (PE .rdata, stripped ELF).
+        for start, end in layout.pcln_candidates:
+            pos = start
+            while pos < end:
+                hit = data.find(magic, pos, end)
+                if hit == -1:
+                    break
+                hdr = cls._validate_header(data, hit, end)
+                if hdr is not None:
+                    return cls(data, layout, hit, end, *hdr)
+                pos = hit + 8
+        return None
+
+    def _resolve_text_base(self) -> int | None:
+        if self.text_start:
+            mapped_off = self.layout.va_to_foff(self.text_start)
+            if mapped_off is not None:
+                return mapped_off
+        pcln_va = self.layout.foff_to_va(self.pcln_off)
+        if pcln_va is not None:
+            needle = struct.pack("<Q", pcln_va)
+            expected_fn_va = pcln_va + self.funcname_off
+            expected_pcln_va = pcln_va + self.pcln_table_off
+            # Direct firstmoduledata in data sections (PE, Linux musl, non-PIE).
+            for start, end in self.layout.data_ranges:
+                pos = start
+                while pos + 192 <= end:
+                    hit = self.data.find(needle, pos, end - 184)
+                    if hit == -1:
+                        break
+                    vals = struct.unpack_from("<24Q", self.data, hit)
+                    if vals[1] == expected_fn_va and vals[13] == expected_pcln_va:
+                        text_off = self.layout.va_to_foff(vals[22])
+                        if text_off is not None:
+                            return text_off
+                    pos = hit + 8
+            # PIE ELF .rela.dyn R_*_RELATIVE entries initializing firstmoduledata.
+            for start, end in self.layout.rela_ranges:
+                pos = start
+                while pos < end:
+                    hit = self.data.find(needle, pos, end)
+                    if hit == -1:
+                        break
+                    rel_off = hit - start
+                    if rel_off % 24 == 16:
+                        entry_pos = hit - 16
+                        base_ro = struct.unpack_from("<Q", self.data, entry_pos)[0]
+                        fn_ok = False
+                        text_va: int | None = None
+                        for k in range(1, 24):
+                            p2 = entry_pos + k * 24
+                            if p2 + 24 > end:
+                                break
+                            ro2, _, ra2 = struct.unpack_from("<QQq", self.data, p2)
+                            delta = ro2 - base_ro
+                            if delta == 8 and ra2 == expected_fn_va:
+                                fn_ok = True
+                            elif delta == 176:
+                                text_va = ra2
+                            elif delta > 184:
+                                break
+                        if fn_ok and text_va is not None:
+                            text_off = self.layout.va_to_foff(text_va)
+                            if text_off is not None:
+                                return text_off
+                    pos = hit + 1
+        return self.layout.text_foff
+
+    def _lookup_name_offset(self, name_off: int) -> tuple[int, int] | None:
+        if self.text_base is None:
+            return None
+        needle = struct.pack("<I", name_off)
+        pos = self.ftab_end
+        while pos < self.pcln_end:
+            hit = self.data.find(needle, pos, self.pcln_end)
+            if hit == -1:
+                return None
+            if hit >= self.ftab_end + 4:
+                fi_pos = hit - 4
+                fi_off = fi_pos - self.ftab_off
+                entry_off = struct.unpack_from("<I", self.data, fi_pos)[0]
+                lo, hi = 0, self.nfunc - 1
+                while lo <= hi:
+                    mid = (lo + hi) // 2
+                    e, fo = struct.unpack_from("<II", self.data, self.ftab_off + mid * 8)
+                    if e < entry_off:
+                        lo = mid + 1
+                    elif e > entry_off:
+                        hi = mid - 1
+                    else:
+                        if fo == fi_off:
+                            next_entry = struct.unpack_from(
+                                "<I", self.data, self.ftab_off + (mid + 1) * 8
+                            )[0]
+                            return (
+                                self.text_base + entry_off,
+                                self.text_base + next_entry,
+                            )
+                        break
+            pos = hit + 1
+        return None
+
+    def find_function(self, suffix: bytes, ranges: RangeList) -> tuple[int, int]:
+        """Return executable [start, end) file offsets for one unique Go function."""
+        cached = self._cache.get(suffix)
+        if cached is None:
+            hits: list[tuple[str, int, int]] = []
+            pos = self.fn_start
+            while pos < self.fn_end:
+                hit = self.data.find(suffix, pos, self.fn_end)
+                if hit == -1:
+                    break
+                # Require package separator '/' or start of function name before suffix.
+                if hit == self.fn_start or self.data[hit - 1] in (0, 47):  # NUL or '/'
+                    ns = self.data.rfind(b"\0", self.fn_start, hit)
+                    name_start = self.fn_start if ns == -1 else ns + 1
+                    bounds = self._lookup_name_offset(name_start - self.fn_start)
+                    if bounds is not None:
+                        full_name = bytes(
+                            self.data[name_start:hit + len(suffix) - 1]
+                        ).decode("utf-8", "replace")
+                        hits.append((full_name, bounds[0], bounds[1]))
+                pos = hit + 1
+            cached = tuple(hits)
+            self._cache[suffix] = cached
+        if not cached:
+            raise SignatureNotFound("Go target function not found in gopclntab")
+        if len(cached) > 1:
+            raise SignatureAmbiguous("Go target function is not unique in gopclntab")
+        _, func_start, func_end = cached[0]
+        if func_start >= func_end or not any(
+            r_start <= func_start and func_end <= r_end for r_start, r_end in ranges
+        ):
+            raise SignatureNotFound("Go target function falls outside executable ranges")
+        return func_start, func_end
+
+
+GoScanFunc = Callable[
+    [bytes | mmap.mmap, _GoPclntab, RangeList],
+    tuple[str, int, bytes],
+]
+
+
+class GoGate:
+    """Go symbol-scoped semantic binary gate."""
+
+    def __init__(self, scanner: GoScanFunc, desc: str = "", arch: str = "") -> None:
+        self.scanner = scanner
+        self.desc = desc
+        self.arch = arch
+
+    def resolve(
+        self,
+        data: bytes | mmap.mmap,
+        ranges: RangeList | None = None,
+        arch: str | None = None,
+        pcln_cache: dict[str, _GoPclntab | None] | None = None,
+    ) -> tuple[str, int, PatchSpec]:
+        if arch is not None and self.arch and arch != self.arch:
+            raise SignatureNotFound("architecture mismatch")
+        effective_arch = arch or self.arch
+        if not effective_arch:
+            raise SignatureNotFound("architecture required for Go gate")
+        if pcln_cache is not None and effective_arch in pcln_cache:
+            pcln = pcln_cache[effective_arch]
+        else:
+            pcln = _GoPclntab.parse(data, effective_arch)
+            if pcln_cache is not None:
+                pcln_cache[effective_arch] = pcln
+        if pcln is None:
+            raise SignatureNotFound("gopclntab not found (unsupported binary?)")
+        search_ranges = ranges or ((0, len(data)),)
+        kind, offset, fix = self.scanner(data, pcln, search_ranges)
+        return kind, offset, PatchSpec(fix, self.desc, self.arch)
+
+
 class Gate:
     """Single architecture-specific binary signature and byte replacement."""
 
@@ -742,7 +1288,9 @@ class Gate:
         data: bytes | mmap.mmap,
         ranges: RangeList | None = None,
         arch: str | None = None,
+        pcln_cache: dict[str, _GoPclntab | None] | None = None,
     ) -> tuple[str, int, Gate]:
+        del arch, pcln_cache
         kind, offset = self.find(data, ranges)
         return kind, offset, self
 
@@ -750,7 +1298,7 @@ class Gate:
 class MultiGate:
     """Select one architecture-specific gate."""
 
-    def __init__(self, *gates: Gate, desc: str = "") -> None:
+    def __init__(self, *gates: Gate | GoGate, desc: str = "") -> None:
         self.gates = gates
         self.desc = desc
 
@@ -759,8 +1307,9 @@ class MultiGate:
         data: bytes | mmap.mmap,
         ranges: RangeList | None = None,
         arch: str | None = None,
-    ) -> tuple[str, int, Gate]:
-        matches: list[tuple[str, int, Gate]] = []
+        pcln_cache: dict[str, _GoPclntab | None] | None = None,
+    ) -> tuple[str, int, Gate | PatchSpec]:
+        matches: list[tuple[str, int, Gate | PatchSpec]] = []
         eligible = [
             gate
             for gate in self.gates
@@ -768,7 +1317,7 @@ class MultiGate:
         ]
         for gate in eligible:
             try:
-                matches.append(gate.resolve(data, ranges, arch))
+                matches.append(gate.resolve(data, ranges, arch, pcln_cache=pcln_cache))
             except SignatureNotFound:
                 pass
         if len(matches) > 1:
@@ -909,7 +1458,7 @@ def _cli_binary_path(path: str) -> str:
     return path
 
 
-def gate_status(path: str, gate: Gate | MultiGate) -> StatusResult:
+def gate_status(path: str, gate: Gate | GoGate | MultiGate) -> StatusResult:
     try:
         wrapper_status = _wrapper_status(path)
         if wrapper_status:
@@ -921,7 +1470,7 @@ def gate_status(path: str, gate: Gate | MultiGate) -> StatusResult:
         return ("unknown", None)
 
 
-def gate_patch(path: str, gate: Gate | MultiGate, app: str, fname: str = "") -> bool:
+def gate_patch(path: str, gate: Gate | GoGate | MultiGate, app: str, fname: str = "") -> bool:
     del fname  # Kept in signature for caller/test compatibility.
     if sys.platform == "darwin":
         path = os.path.realpath(path)
@@ -964,9 +1513,9 @@ def gate_patch(path: str, gate: Gate | MultiGate, app: str, fname: str = "") -> 
 
 def _gate_write(
     path: str,
-    gate: Gate | MultiGate,
+    gate: Gate | GoGate | MultiGate,
     offset: int,
-    matched_gate: Gate,
+    matched_gate: Gate | PatchSpec,
     before: str,
     app: str,
 ) -> bool:
@@ -991,7 +1540,7 @@ def _gate_write(
                 if (
                     current_kind != "unpatched"
                     or current_off != offset
-                    or current_gate is not matched_gate
+                    or current_gate != matched_gate
                 ):
                     raise OSError("target changed before patch write")
                 file_obj.seek(offset)
@@ -1013,7 +1562,7 @@ def _gate_write(
         ranges, arch = executable_info(path)
         with mapped(path) as data:
             final_kind, final_off, final_gate = gate.resolve(data, ranges, arch)
-        if final_kind != "patched" or final_off != offset or final_gate is not matched_gate:
+        if final_kind != "patched" or final_off != offset or final_gate != matched_gate:
             raise OSError("post-write signature verification failed")
     except Exception as exc:
         try:
@@ -1039,52 +1588,209 @@ def _gate_write(
 # Target Gate Definitions & Default Discovery
 # =============================================================================
 
-# CLI eligibility screen
-# CLI 1.5.30 x64 handleAuthResult.func1: test rcx,rcx ; je ; cmp byte[rcx+8],0 ; jne eligible ;
-# mov rax,rcx ; call IneligibilityFromResult ; copy stack results to +0xa8/+0x60.
-# Repeating test rcx,rcx keeps ZF=0, so jne selects eligible without changing the formatter.
-CLI_GATE_X64 = Gate(
-    rb"\x48\x85\xc9\x0f\x84....\x80\x79\x08\x00\x0f\x85....\x48\x89\xc8\xe8...."
-    rb"\x48\x8b\x0c\x24\x48\x89\x8c\x24\xa8\x00\x00\x00"
-    rb"\x48\x8b\x4c\x24\x08\x48\x89\x4c\x24\x60",
-    rb"\x48\x85\xc9\x0f\x84....\x48\x85\xc9\x90\x0f\x85....\x48\x89\xc8\xe8...."
-    rb"\x48\x8b\x0c\x24\x48\x89\x8c\x24\xa8\x00\x00\x00"
-    rb"\x48\x8b\x4c\x24\x08\x48\x89\x4c\x24\x60",
-    b"\x48\x85\xc9\x90",
-    offset=9,
+_CLI_HANDLE_AUTH_SYMBOL = b"backend.(*ServerBackend).handleAuthResult.func1\0"
+_CLI_INELIGIBLE_SYMBOL = b"backend.IneligibilityFromResult\0"
+_VALIDATOR_SYMBOL = b"authclient.(*PersonalAuthValidator).Validate\0"
+
+# x64 register numbers usable directly in [reg+disp8] without SIB/disp0 special cases.
+_X64_BASE_REGS = (0, 1, 2, 3, 6, 7, 8, 9, 10, 11, 14, 15)
+_X64_NOPS = (
+    b"\x66\x0f\x1f\x84\x00\x00\x00\x00\x00",
+    b"\x0f\x1f\x84\x00\x00\x00\x00\x00",
+    b"\x0f\x1f\x80\x00\x00\x00\x00",
+    b"\x66\x0f\x1f\x44\x00\x00",
+    b"\x0f\x1f\x44\x00\x00",
+    b"\x0f\x1f\x40\x00",
+    b"\x0f\x1f\x00",
+    b"\x66\x90",
+    b"\x90",
+)
+
+
+def _sign_extend(value: int, bits: int) -> int:
+    sign = 1 << (bits - 1)
+    return (value & (sign - 1)) - (value & sign)
+
+
+def _require_unique_scan(
+    matches: Sequence[tuple[str, int, bytes]],
+) -> tuple[str, int, bytes]:
+    if not matches:
+        raise SignatureNotFound("gate signature not found (unsupported version?)")
+    if len(matches) > 1:
+        states = {state for state, _, _ in matches}
+        if len(states) > 1:
+            raise SignatureAmbiguous("both patched and unpatched gate signatures are present")
+        raise SignatureAmbiguous("gate signature is not unique — refusing to guess")
+    return matches[0]
+
+
+def _read_x64_jcc(
+    buf: bytes, pos: int, short_op: int, near_op2: int
+) -> tuple[int, int] | None:
+    """Read x64 jcc (rel8 or rel32), returning (next_pos, target_pos)."""
+    if pos + 2 <= len(buf) and buf[pos] == short_op:
+        rel = struct.unpack_from("<b", buf, pos + 1)[0]
+        return pos + 2, pos + 2 + rel
+    if pos + 6 <= len(buf) and buf[pos] == 0x0F and buf[pos + 1] == near_op2:
+        rel = struct.unpack_from("<i", buf, pos + 2)[0]
+        return pos + 6, pos + 6 + rel
+    return None
+
+
+def _skip_x64_nops(buf: bytes, pos: int, max_bytes: int = 16) -> int:
+    limit = min(len(buf), pos + max_bytes)
+    while pos < limit:
+        for nop in _X64_NOPS:
+            if pos + len(nop) <= limit and buf[pos:pos + len(nop)] == nop:
+                pos += len(nop)
+                break
+        else:
+            break
+    return pos
+
+
+def _scan_cli_x64_code(
+    code: bytes, func_start: int, inelig_off: int
+) -> tuple[str, int, bytes]:
+    """Locate CLI eligibility gate inside handleAuthResult.func1 (x64).
+
+    Matches: test reg,reg ; je eligible ; (cmp byte[reg+8],0 | test reg,reg ; nop*) ;
+    jne eligible ; [mov rax,reg] ; [nop*] ; call IneligibilityFromResult.
+    Verifies je/jne share the same eligible target and call resolves to IneligibilityFromResult.
+    """
+    matches: list[tuple[str, int, bytes]] = []
+    limit = len(code)
+    for pos in range(limit - 12):
+        rex = code[pos]
+        if rex not in (0x48, 0x4D) or code[pos + 1] != 0x85:
+            continue
+        modrm = code[pos + 2]
+        if (modrm & 0xC0) != 0xC0:
+            continue
+        low = modrm & 7
+        if ((modrm >> 3) & 7) != low:
+            continue
+        reg = low + (8 if rex == 0x4D else 0)
+        if reg not in _X64_BASE_REGS:
+            continue
+        je = _read_x64_jcc(code, pos + 3, 0x74, 0x84)
+        if je is None:
+            continue
+        cmp_pos, je_target = je
+        if reg < 8:
+            cmp_bytes = bytes((0x80, 0x78 | reg, 0x08, 0x00))
+            fix_bytes = bytes((0x48, 0x85, modrm, 0x90))
+            mov_to_rax = b"" if reg == 0 else bytes((0x48, 0x89, 0xC0 | (reg << 3)))
+        else:
+            cmp_bytes = bytes((0x41, 0x80, 0x78 | low, 0x08, 0x00))
+            fix_bytes = bytes((0x4D, 0x85, modrm, 0x90, 0x90))
+            mov_to_rax = bytes((0x4C, 0x89, 0xC0 | (low << 3)))
+        flag_slice = code[cmp_pos:cmp_pos + len(cmp_bytes)]
+        if flag_slice == cmp_bytes:
+            state = "unpatched"
+        elif flag_slice == fix_bytes:
+            state = "patched"
+        else:
+            continue
+        jne = _read_x64_jcc(code, cmp_pos + len(cmp_bytes), 0x75, 0x85)
+        if jne is None:
+            continue
+        after_jne, jne_target = jne
+        if jne_target != je_target or not (after_jne < je_target < limit):
+            continue
+        p = after_jne
+        if mov_to_rax:
+            if code[p:p + len(mov_to_rax)] != mov_to_rax:
+                continue
+            p += len(mov_to_rax)
+        p = _skip_x64_nops(code, p)
+        if p + 5 > limit or code[p] != 0xE8:
+            continue
+        call_rel = struct.unpack_from("<i", code, p + 1)[0]
+        if func_start + p + 5 + call_rel != inelig_off:
+            continue
+        matches.append((state, func_start + cmp_pos, fix_bytes))
+    return _require_unique_scan(matches)
+
+
+def _scan_cli_x64(
+    data: bytes | mmap.mmap, pcln: _GoPclntab, ranges: RangeList
+) -> tuple[str, int, bytes]:
+    func_start, func_end = pcln.find_function(_CLI_HANDLE_AUTH_SYMBOL, ranges)
+    inelig_off, _ = pcln.find_function(_CLI_INELIGIBLE_SYMBOL, ranges)
+    return _scan_cli_x64_code(bytes(data[func_start:func_end]), func_start, inelig_off)
+
+
+def _scan_cli_arm64_code(
+    code: bytes, func_start: int, inelig_off: int
+) -> tuple[str, int, bytes]:
+    """Locate CLI eligibility gate inside handleAuthResult.func1 (arm64).
+
+    Matches: cbz xB,eligible ; (ldrb wF,[xB,#8] | mov wF,#1) ; tbnz wF,#0,eligible ;
+    [mov x0,xB] ; bl IneligibilityFromResult.
+    Verifies cbz/tbnz share the same eligible target and bl resolves to IneligibilityFromResult.
+    """
+    matches: list[tuple[str, int, bytes]] = []
+    limit = len(code)
+    for pos in range(0, limit - 15, 4):
+        ins0, ins1, ins2, ins3 = struct.unpack_from("<IIII", code, pos)
+        if (ins0 & 0xFF000000) != 0xB4000000:  # cbz xB, label
+            continue
+        base_reg = ins0 & 31
+        if base_reg == 31:
+            continue
+        cbz_target = pos + _sign_extend((ins0 >> 5) & 0x7FFFF, 19) * 4
+        if (ins1 & 0xFFFFFFE0) == (0x39402000 | (base_reg << 5)):  # ldrb wF,[xB,#8]
+            state = "unpatched"
+            flag_reg = ins1 & 31
+        elif (ins1 & 0xFFFFFFE0) == 0x52800020:  # mov wF,#1
+            state = "patched"
+            flag_reg = ins1 & 31
+        else:
+            continue
+        if flag_reg == 31:
+            continue
+        if (ins2 & 0xFFF8001F) != (0x37000000 | flag_reg):  # tbnz wF,#0,label
+            continue
+        tbnz_target = pos + 8 + _sign_extend((ins2 >> 5) & 0x3FFF, 14) * 4
+        if tbnz_target != cbz_target or not (pos + 16 <= cbz_target < limit):
+            continue
+        bl_pos = pos + 12
+        ins_bl = ins3
+        if base_reg != 0 and ins3 == (0xAA0003E0 | (base_reg << 16)):  # mov x0,xB
+            if pos + 20 > limit:
+                continue
+            bl_pos = pos + 16
+            ins_bl = struct.unpack_from("<I", code, bl_pos)[0]
+        if (ins_bl & 0xFC000000) != 0x94000000:  # bl target
+            continue
+        bl_target = func_start + bl_pos + _sign_extend(ins_bl & 0x03FFFFFF, 26) * 4
+        if bl_target != inelig_off:
+            continue
+        fix = struct.pack("<I", 0x52800020 | flag_reg)
+        matches.append((state, func_start + pos + 4, fix))
+    return _require_unique_scan(matches)
+
+
+def _scan_cli_arm64(
+    data: bytes | mmap.mmap, pcln: _GoPclntab, ranges: RangeList
+) -> tuple[str, int, bytes]:
+    func_start, func_end = pcln.find_function(_CLI_HANDLE_AUTH_SYMBOL, ranges)
+    inelig_off, _ = pcln.find_function(_CLI_INELIGIBLE_SYMBOL, ranges)
+    return _scan_cli_arm64_code(bytes(data[func_start:func_end]), func_start, inelig_off)
+
+
+CLI_GATE_X64 = GoGate(
+    _scan_cli_x64,
     desc="eligibility screen off (x64)",
     arch="x64",
 )
-
-
-def _cli_arm64_context(
-    data: bytes | mmap.mmap, match: re.Match[bytes], start: int, end: int
-) -> bool:
-    del end
-    offset = match.start()
-    if offset - 8 < start:
-        return False
-    cbnz_x1, cbz_x0 = struct.unpack_from("<II", data, offset - 8)
-    return (
-        (cbnz_x1 & 0xFF00001F) == 0xB5000001
-        and (cbz_x0 & 0xFF00001F) == 0xB4000000
-    )
-
-
-# CLI 1.5.30 arm64: ldrb w2,[x0,#8] ; tbnz w2,#0,eligible ;
-# bl IneligibilityFromResult ; str x0,[sp,#0xa0] ; str x1,[sp,#0x58] ; mov x0,#16.
-# mov w2,#1 selects the existing eligible branch.
-CLI_GATE_ARM64 = Gate(
-    rb"\x02\x20\x40\x39[\x02\x22\x42\x62\x82\xa2\xc2\xe2].[\x00-\x07]\x37"
-    rb"...[\x94-\x97]\xe0\x53\x00\xf9\xe1\x2f\x00\xf9\xe0\x03\x7c\xb2",
-    rb"\x22\x00\x80\x52[\x02\x22\x42\x62\x82\xa2\xc2\xe2].[\x00-\x07]\x37"
-    rb"...[\x94-\x97]\xe0\x53\x00\xf9\xe1\x2f\x00\xf9\xe0\x03\x7c\xb2",
-    b"\x22\x00\x80\x52",
+CLI_GATE_ARM64 = GoGate(
+    _scan_cli_arm64,
     desc="eligibility screen off (arm64)",
     arch="arm64",
-    accept=_cli_arm64_context,
 )
-
 CLI_GATE = MultiGate(CLI_GATE_X64, CLI_GATE_ARM64, desc="eligibility screen off")
 
 
@@ -1122,37 +1828,165 @@ def cli_default_paths() -> list[str]:
     return paths
 
 
-# Manager auth result
-# Manager 2.40.0 & Extension 1.14.0 / agy 1.5.30 x64:
-# force hasValidAuth and fall through to token attachment.
-# cmp byte[rax+8],0 ; je ; mov rdx,[rsp+0x90] ; mov [rax+0x60],rdx
-# Replacing cmp/je with mov byte[rax+8],1 ; nop*2 selects the success path.
-MANAGER_GATE_X64 = Gate(
-    rb"\x80\x78\x08\x00\x74.\x48\x8b\x94\x24\x90\x00\x00\x00\x48\x89\x50\x60",
-    rb"\xc6\x40\x08\x01\x90\x90\x48\x8b\x94\x24\x90\x00\x00\x00\x48\x89\x50\x60",
-    b"\xc6\x40\x08\x01\x90\x90",
+def _match_x64_token_attach(code: bytes, pos: int, base_reg: int) -> int | None:
+    """Match mov tmp,[rsp+disp] ; mov [base_reg+0x60],tmp and return end offset."""
+    limit = len(code)
+    if pos + 8 > limit:
+        return None
+    rex = code[pos]
+    if rex not in (0x48, 0x4C) or code[pos + 1] != 0x8B:
+        return None
+    modrm = code[pos + 2]
+    mod = modrm >> 6
+    if mod == 3 or (modrm & 7) != 4 or code[pos + 3] != 0x24:  # SIB [rsp]
+        return None
+    disp_len = 0 if mod == 0 else (1 if mod == 1 else 4)
+    tmp_reg = ((modrm >> 3) & 7) + (8 if rex == 0x4C else 0)
+    store_pos = pos + 4 + disp_len
+    if store_pos + 4 > limit:
+        return None
+    store_rex = 0x48 | (4 if tmp_reg >= 8 else 0) | (1 if base_reg >= 8 else 0)
+    store_modrm = 0x40 | ((tmp_reg & 7) << 3) | (base_reg & 7)
+    if code[store_pos:store_pos + 4] != bytes((store_rex, 0x89, store_modrm, 0x60)):
+        return None
+    return store_pos + 4
+
+
+def _scan_validator_x64_code(code: bytes, func_start: int) -> tuple[str, int, bytes]:
+    """Locate PersonalAuthValidator.Validate gate (x64, register & stack-offset agnostic).
+
+    Matches: cmp byte[reg+8],0 ; je skip ; mov tmp,[rsp+disp] ; mov [reg+0x60],tmp
+    -> mov byte[reg+8],1 ; nop*jump_len (forces hasValidAuth=true and falls through).
+    """
+    matches: list[tuple[str, int, bytes]] = []
+    limit = len(code)
+    for pos in range(limit - 12):
+        # Detect optional REX.B (0x41) for r8..r15.
+        if code[pos] == 0x41 and pos + 5 <= limit and code[pos + 1] in (0x80, 0xC6):
+            op = code[pos + 1]
+            modrm = code[pos + 2]
+            imm_off = pos + 3
+            prefix_len = 5
+            reg_hi = 8
+        elif code[pos] in (0x80, 0xC6) and pos + 4 <= limit:
+            op = code[pos]
+            modrm = code[pos + 1]
+            imm_off = pos + 2
+            prefix_len = 4
+            reg_hi = 0
+        else:
+            continue
+        low = modrm & 7
+        reg = low + reg_hi
+        if reg not in _X64_BASE_REGS:
+            continue
+        if op == 0x80 and (modrm & 0xF8) == 0x78 and code[imm_off:imm_off + 2] == b"\x08\x00":
+            je = _read_x64_jcc(code, pos + prefix_len, 0x74, 0x84)
+            if je is None:
+                continue
+            after_jcc, je_target = je
+            after_store = _match_x64_token_attach(code, after_jcc, reg)
+            if after_store is None or not (after_store <= je_target < limit):
+                continue
+            jump_len = after_jcc - (pos + prefix_len)
+            mov_head = (
+                bytes((0x41, 0xC6, 0x40 | low, 0x08, 0x01))
+                if reg_hi
+                else bytes((0xC6, 0x40 | low, 0x08, 0x01))
+            )
+            matches.append(("unpatched", func_start + pos, mov_head + b"\x90" * jump_len))
+        elif op == 0xC6 and (modrm & 0xF8) == 0x40 and code[imm_off:imm_off + 2] == b"\x08\x01":
+            for jump_len in (2, 6):
+                after_nops = pos + prefix_len + jump_len
+                if code[pos + prefix_len:after_nops] != b"\x90" * jump_len:
+                    continue
+                if _match_x64_token_attach(code, after_nops, reg) is not None:
+                    matches.append((
+                        "patched",
+                        func_start + pos,
+                        bytes(code[pos:after_nops]),
+                    ))
+                    break
+    return _require_unique_scan(matches)
+
+
+def _scan_validator_x64(
+    data: bytes | mmap.mmap, pcln: _GoPclntab, ranges: RangeList
+) -> tuple[str, int, bytes]:
+    func_start, func_end = pcln.find_function(_VALIDATOR_SYMBOL, ranges)
+    return _scan_validator_x64_code(bytes(data[func_start:func_end]), func_start)
+
+
+def _match_arm64_token_attach(ins2: int, ins3: int, base_reg: int) -> bool:
+    """Match ldp/stp or ldr/str copying token from [sp,#imm] to [xB,#0x60]."""
+    if (ins2 & 0xFFC003E0) == 0xA94003E0:  # ldp xT1,xT2,[sp,#imm]
+        t1 = ins2 & 31
+        t2 = (ins2 >> 10) & 31
+        if t1 != 31 and t2 != 31 and ins3 == (0xA9060000 | (t2 << 10) | (base_reg << 5) | t1):
+            return True
+    if (ins2 & 0xFFC003E0) == 0xF94003E0:  # ldr xT1,[sp,#imm]
+        t1 = ins2 & 31
+        if t1 != 31 and ins3 == (0xF9003000 | (base_reg << 5) | t1):
+            return True
+    return False
+
+
+def _scan_validator_arm64_code(code: bytes, func_start: int) -> tuple[str, int, bytes]:
+    """Locate PersonalAuthValidator.Validate gate (arm64, register & stack-offset agnostic).
+
+    Matches: ldrb wF,[xB,#8] ; tbz wF,#0,skip ; ldp/ldr [sp,#imm] ; stp/str [xB,#0x60]
+    -> mov wF,#1 ; strb wF,[xB,#8] (forces hasValidAuth=true and falls through).
+    """
+    matches: list[tuple[str, int, bytes]] = []
+    limit = len(code)
+    for pos in range(0, limit - 15, 4):
+        ins0, ins1, ins2, ins3 = struct.unpack_from("<IIII", code, pos)
+        if (ins0 & 0xFFFFFC00) == 0x39402000:  # ldrb wF,[xB,#8]
+            base_reg = (ins0 >> 5) & 31
+            flag_reg = ins0 & 31
+            if base_reg == 31 or flag_reg == 31:
+                continue
+            if (ins1 & 0xFFF8001F) != (0x36000000 | flag_reg):  # tbz wF,#0,skip
+                continue
+            tbz_target = pos + 4 + _sign_extend((ins1 >> 5) & 0x3FFF, 14) * 4
+            if not (pos + 16 <= tbz_target < limit):
+                continue
+            if not _match_arm64_token_attach(ins2, ins3, base_reg):
+                continue
+            fix = struct.pack("<II", 0x52800020 | flag_reg, 0x39002000 | (base_reg << 5) | flag_reg)
+            matches.append(("unpatched", func_start + pos, fix))
+        elif (ins0 & 0xFFFFFFE0) == 0x52800020 and (ins1 & 0xFFFFFC00) == 0x39002000:
+            flag_reg = ins0 & 31
+            base_reg = (ins1 >> 5) & 31
+            if base_reg == 31 or flag_reg == 31 or (ins1 & 31) != flag_reg:
+                continue
+            if not _match_arm64_token_attach(ins2, ins3, base_reg):
+                continue
+            fix = struct.pack("<II", ins0, ins1)
+            matches.append(("patched", func_start + pos, fix))
+    return _require_unique_scan(matches)
+
+
+def _scan_validator_arm64(
+    data: bytes | mmap.mmap, pcln: _GoPclntab, ranges: RangeList
+) -> tuple[str, int, bytes]:
+    func_start, func_end = pcln.find_function(_VALIDATOR_SYMBOL, ranges)
+    return _scan_validator_arm64_code(bytes(data[func_start:func_end]), func_start)
+
+
+MANAGER_GATE_X64 = GoGate(
+    _scan_validator_x64,
     desc="hasValidAuth=true",
     arch="x64",
 )
-
-# Manager 2.40.0 & Extension 1.14.0 / agy 1.5.30 arm64:
-# Force hasValidAuth and remove the token-attachment branch.
-#   ldrb w4,[x3,#8] ; tbz w4,#0,skip  ->  mov w4,#1 ; strb w4,[x3,#8]
-# Keep the current ldp x4,x5,[sp,#0xa0] ; stp x4,x5,[x3,#0x60] context.
-# Only the tbz displacement varies; Rt=w4 and bit #0 stay fixed.
-MANAGER_GATE_ARM64 = Gate(
-    rb"\x64\x20\x40\x39[\x04\x24\x44\x64\x84\xa4\xc4\xe4]."
-    rb"[\x00-\x07]\x36\xe4\x17\x4a\xa9\x64\x14\x06\xa9",
-    rb"\x24\x00\x80\x52\x64\x20\x00\x39\xe4\x17\x4a\xa9"
-    rb"\x64\x14\x06\xa9",
-    b"\x24\x00\x80\x52\x64\x20\x00\x39",
+MANAGER_GATE_ARM64 = GoGate(
+    _scan_validator_arm64,
     desc="hasValidAuth=true (arm64)",
     arch="arm64",
 )
-
 MANAGER_GATE = MultiGate(MANAGER_GATE_X64, MANAGER_GATE_ARM64, desc="hasValidAuth=true")
 
-# Extension 1.14.0 / agy 1.5.30 uses the verified Manager 2.40.0 x64 and ARM64 gates.
+# Extension shares authclient.(*PersonalAuthValidator).Validate with Manager.
 EXTENSION_GATE = MultiGate(
     MANAGER_GATE_X64,
     MANAGER_GATE_ARM64,

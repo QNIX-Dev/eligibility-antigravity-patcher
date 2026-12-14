@@ -40,28 +40,13 @@ transaction coverage.
 
 ## Signature style
 
-- Write every original and patched signature directly inside its `Gate` as an inline raw-bytes regular expression (`rb"..."`).
-- Do not build signatures from named regex fragments, module-level signature variables, f-strings, joins, or concatenated helper constants.
+- Go binary eligibility gates (`CLI_GATE`, `MANAGER_GATE`, `EXTENSION_GATE`) use `GoGate` scoped to exact Go functions resolved via `gopclntab` (`_GoPclntab`) inside executable PE, ELF, or Mach-O ranges.
+- Keep `GoGate` scanners semantic and register/stack-offset resilient (e.g., verify branch targets and exact `call`/`bl` target symbols, compute patch bytes for the matched registers, and enforce strict uniqueness inside the target function).
+- For static `Gate` declarations (such as `DESKTOP_TOKEN_GATE_ARM64`), write every original and patched signature directly inside its `Gate` as an inline raw-bytes regular expression (`rb"..."`).
+- Do not build static `Gate` signatures from named regex fragments, module-level signature variables, f-strings, joins, or concatenated helper constants.
 - Adjacent raw-bytes literals inside the same `Gate` argument are allowed only to wrap a long regex across lines; Python must concatenate them implicitly.
-- Keep the complete signature visible at the `Gate` declaration so it can be reviewed as one unit.
-- Use regex wildcards or byte classes only for bytes that genuinely vary, such as relative branch displacements. Keep opcode, register, bit-number, and stable surrounding-instruction bytes constrained.
-- Add a short instruction-level comment above each binary gate explaining what the regex matches and what the replacement does.
-- A context callback such as `accept=` may be used when required to validate bytes immediately outside the regex match, but the signature itself must still remain an inline regex in the `Gate` declaration.
-- Keep only the latest verified signature for each target and architecture; replace obsolete layouts instead of retaining version compatibility.
-- When a signature changes, use bytes from the real build in a minimal regression test covering both `unpatched` and `patched` recognition. Remove tests for obsolete layouts; preserve shared safety and transaction tests.
-
-Example of the required formatting:
-
-```python
-EXAMPLE_GATE = Gate(
-    rb"\x01\x02....\x03"
-    rb"\x04\x05",
-    rb"\x06\x07....\x03"
-    rb"\x04\x05",
-    b"\x06\x07", desc="example", arch="arm64")
-```
-
-Do not rewrite the example above as separately named prefix, branch, or tail variables.
+- Add a short instruction-level comment above each binary gate or scanner explaining what it matches and what the replacement does.
+- When a gate changes, use real build instruction bytes in minimal regression tests covering both `unpatched` and `patched` recognition, negative checks (wrong targets/registers), and shared safety/transaction coverage.
 
 ## Testing new application builds
 

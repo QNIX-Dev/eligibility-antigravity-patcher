@@ -127,46 +127,226 @@ def _mac_app(tmp, electron=False):
     return app, main, signature, language_server, main_js
 
 
-CLI_X64_BYTES = bytes.fromhex(
-    # CLI 1.5.30 Windows x64, offset 0x3c4ad34, SHA256
-    # 5e7a6620d8b46f020381b7e0b39b40eb962714e6c41f603dbb3311085c8efd66.
-    "4885c90f84d0010000807908000f85c60100004889c8e8fa3dfaff"
-    "488b0c2448898c24a8000000488b4c240848894c2460"
-)
-CLI_ARM64_BYTES = bytes.fromhex(
-    # CLI 1.5.30 Windows ARM64, offset 0x34780b8, SHA256
-    # c47d8c1939696ebf8f6b8976b4d0dd00e676e88a01c32c3e769b6345b8dbfd7b.
-    "411800b5a00b00b402204039620b003738ccfe97e05300f9e12f00f9e0037cb2"
-)
-MANAGER_X64_BYTES = bytes.fromhex(
-    # Manager 2.40.0 Windows x64 (0x23be580, SHA256
-    # 9120f81fc34ad378eabe75d378384c25397c9d8c1a58cc0de1538afad9e49489) &
-    # Extension agy 1.5.30 Windows x64 (0x3240500).
-    "807808007447488b94249000000048895060"
-)
-MANAGER_ARM64_BYTES = bytes.fromhex(
-    # Manager 2.40.0 Windows ARM64 (0x2048c9c, SHA256
-    # e085df637f406fe0c30182abda092be5bd073d4b3ccaf766f8882d449cdd1935) &
-    # Extension agy 1.5.30 macOS ARM64 (0x2992ddc).
-    "64204039a4010036e4174aa9641406a9"
-)
+def _build_gopclntab(funcs, arch="x64"):
+    """Build a minimal valid Go 1.20+ gopclntab for sorted (name, entry, end) entries."""
+    minlc = 1 if arch == "x64" else 4
+    names = bytearray()
+    name_offs = []
+    for name, _, _ in funcs:
+        name_offs.append(len(names))
+        names.extend(name + b"\0")
+    fn_off = 0x48
+    cu_off = (fn_off + len(names) + 7) & ~7
+    pcln_off = cu_off
+    nfunc = len(funcs)
+    ftab_size = (nfunc + 1) * 8
+    ftab = bytearray(ftab_size)
+    func_infos = bytearray()
+    for i, (_, entry, _) in enumerate(funcs):
+        fi_off = ftab_size + len(func_infos)
+        struct.pack_into("<II", ftab, i * 8, entry, fi_off)
+        func_infos.extend(struct.pack("<II", entry, name_offs[i]))
+    struct.pack_into("<II", ftab, nfunc * 8, funcs[-1][2], 0)
+    hdr = struct.pack(
+        "<IBBBBQQQQQQQQ",
+        0xFFFFFFF1, 0, 0, minlc, 8,
+        nfunc, 0, 0, fn_off, cu_off, cu_off, cu_off, pcln_off,
+    )
+    return bytes(hdr + names.ljust(cu_off - fn_off, b"\0") + ftab + func_infos)
+
+
+def _minimal_go_pe(funcs, code, machine=0x8664):
+    arch = "arm64" if machine == 0xAA64 else "x64"
+    pcln = _build_gopclntab(funcs, arch=arch)
+    text_off = 0x200
+    text_size = max(0x40, (len(code) + 0x1F) & ~0x1F)
+    rdata_off = text_off + text_size
+    rdata_size = max(0x40, (len(pcln) + 0x1F) & ~0x1F)
+    image = bytearray(rdata_off + rdata_size + 0x10)
+    image[:2] = b"MZ"
+    struct.pack_into("<I", image, 0x3C, 0x80)
+    image[0x80:0x84] = b"PE\0\0"
+    struct.pack_into("<H", image, 0x84, machine)
+    struct.pack_into("<H", image, 0x86, 2)
+    struct.pack_into("<H", image, 0x94, 0x20)
+    opt = 0x98
+    struct.pack_into("<H", image, opt, 0x20B)
+    struct.pack_into("<Q", image, opt + 24, 0x140000000)
+    sec = opt + 0x20
+    image[sec:sec + 8] = b".text\0\0\0"
+    struct.pack_into("<IIII", image, sec + 8, text_size, 0x1000, text_size, text_off)
+    struct.pack_into("<I", image, sec + 36, 0x60000020)
+    sec2 = sec + 40
+    image[sec2:sec2 + 8] = b".rdata\0\0"
+    struct.pack_into("<IIII", image, sec2 + 8, rdata_size, 0x10000, rdata_size, rdata_off)
+    struct.pack_into("<I", image, sec2 + 36, 0x40000040)
+    image[text_off:text_off + len(code)] = code
+    image[rdata_off:rdata_off + len(pcln)] = pcln
+    return bytes(image)
+
+
+def _minimal_go_elf(funcs, code, machine=0x3E):
+    arch = "arm64" if machine == 0xB7 else "x64"
+    pcln = _build_gopclntab(funcs, arch=arch)
+    text_off = 0x100
+    text_size = max(0x40, (len(code) + 0x1F) & ~0x1F)
+    ro_off = text_off + text_size
+    ro_size = max(0x40, (len(pcln) + 0x1F) & ~0x1F)
+    image = bytearray(ro_off + ro_size + 0x10)
+    image[:6] = b"\x7fELF\x02\x01"
+    struct.pack_into("<H", image, 18, machine)
+    struct.pack_into("<Q", image, 32, 64)
+    struct.pack_into("<HH", image, 54, 56, 2)
+    struct.pack_into("<IIQQQQ", image, 64, 1, 5, text_off, text_off, text_off, text_size)
+    struct.pack_into("<IIQQQQ", image, 64 + 56, 1, 4, ro_off, ro_off, ro_off, ro_size)
+    image[text_off:text_off + len(code)] = code
+    image[ro_off:ro_off + len(pcln)] = pcln
+    return bytes(image)
+
+
+def _minimal_go_macho(funcs, code, cputype=0x0100000C):
+    arch = "arm64" if cputype == 0x0100000C else "x64"
+    pcln = _build_gopclntab(funcs, arch=arch)
+    text_off = 0x200
+    text_size = max(0x40, (len(code) + 0x1F) & ~0x1F)
+    pcln_off = text_off + text_size
+    pcln_size = max(0x40, (len(pcln) + 0x1F) & ~0x1F)
+    image = bytearray(pcln_off + pcln_size + 0x10)
+    image[:4] = b"\xcf\xfa\xed\xfe"
+    struct.pack_into("<I", image, 4, cputype)
+    struct.pack_into("<I", image, 16, 1)
+    cmd_size = 72 + 2 * 80
+    struct.pack_into("<I", image, 20, cmd_size)
+    cmd = 32
+    struct.pack_into("<II", image, cmd, 0x19, cmd_size)
+    image[cmd + 8:cmd + 14] = b"__TEXT"
+    struct.pack_into("<QQQQ", image, cmd + 24, 0, len(image), 0, len(image))
+    struct.pack_into("<I", image, cmd + 64, 2)
+    s1 = cmd + 72
+    image[s1:s1 + 6] = b"__text"
+    image[s1 + 16:s1 + 22] = b"__TEXT"
+    struct.pack_into("<QQI", image, s1 + 32, text_off, text_size, text_off)
+    struct.pack_into("<I", image, s1 + 64, 0x80000400)
+    s2 = s1 + 80
+    image[s2:s2 + 16] = b"__lrodata_gopcln"
+    image[s2 + 16:s2 + 22] = b"__TEXT"
+    struct.pack_into("<QQI", image, s2 + 32, pcln_off, pcln_size, pcln_off)
+    image[text_off:text_off + len(code)] = code
+    image[pcln_off:pcln_off + len(pcln)] = pcln
+    return bytes(image)
+
+
+def _go_cli_fixture(arch="x64"):
+    """Build real CLI 1.5.30 gate instructions + IneligibilityFromResult stub."""
+    inelig = b"\xc3" * 16 if arch == "x64" else b"\xc0\x03\x5f\xd6" * 4
+    if arch == "x64":
+        # Real CLI 1.5.30 x64 handleAuthResult.func1 gate with call to IneligibilityFromResult at 0x0.
+        # Function starts at 0x20: test rcx,rcx ; je +0x1b ; cmp byte[rcx+8],0 ; jne +0x11 ;
+        # mov rax,rcx ; call 0x0 ; ... ; eligible target at +0x24.
+        call_rel = struct.pack("<i", 0 - (0x20 + 27))
+        fn_code = (
+            b"\x48\x85\xc9\x0f\x84\x1b\x00\x00\x00"
+            b"\x80\x79\x08\x00\x0f\x85\x11\x00\x00\x00"
+            b"\x48\x89\xc8\xe8" + call_rel + b"\x90" * 16 + b"\xc3"
+        )
+        gate_rel = 9
+        expected_fix = b"\x48\x85\xc9\x90"
+    else:
+        # Real CLI 1.5.30 arm64 handleAuthResult.func1 gate:
+        # cbnz x1,+0x18 ; cbz x0,+0x14 ; ldrb w2,[x0,#8] ; tbnz w2,#0,+0xc ; bl 0x0 ; ret ; ret.
+        bl_ins = 0x94000000 | (((0 - (0x20 + 16)) // 4) & 0x03FFFFFF)
+        fn_code = struct.pack(
+            "<IIIIIII",
+            0xB50000C1,  # cbnz x1, +0x18
+            0xB40000A0,  # cbz  x0, +0x14 (pos 0x18)
+            0x39402002,  # ldrb w2, [x0, #8]
+            0x37000062,  # tbnz w2, #0, +0xc (pos 0x18)
+            bl_ins,      # bl   IneligibilityFromResult
+            0xD65F03C0,
+            0xD65F03C0,
+        )
+        gate_rel = 8
+        expected_fix = b"\x22\x00\x80\x52"
+    code = inelig.ljust(0x20, b"\x90" if arch == "x64" else b"\x00") + fn_code
+    funcs = [
+        (b"google3/third_party/jetski/cli/backend/backend.IneligibilityFromResult", 0, 0x20),
+        (b"google3/third_party/jetski/cli/backend/backend.(*ServerBackend).handleAuthResult.func1", 0x20, len(code)),
+    ]
+    return funcs, code, 0x20 + gate_rel, expected_fix
+
+
+def _go_validator_fixture(arch="x64"):
+    """Build real Manager 2.40.0 / agy 1.5.30 PersonalAuthValidator.Validate code."""
+    if arch == "x64":
+        # Real bytes: cmp byte[rax+8],0 ; je +0x10 ; mov rdx,[rsp+0x90] ; mov [rax+0x60],rdx ; ... ; ret
+        fn_code = bytes.fromhex("807808007410488b94249000000048895060") + b"\x90" * 4 + b"\xc3"
+        expected_fix = b"\xc6\x40\x08\x01\x90\x90"
+    else:
+        # Real bytes: ldrb w4,[x3,#8] ; tbz w4,#0,+0xc ; ldp x4,x5,[sp,#0xa0] ; stp x4,x5,[x3,#0x60] ; ret
+        fn_code = struct.pack(
+            "<IIIII",
+            0x39402064,  # ldrb w4, [x3, #8]
+            0x36000064,  # tbz  w4, #0, +0xc (offset 0x10 -> ret)
+            0xA94A17E4,  # ldp  x4, x5, [sp, #0xa0]
+            0xA9061464,  # stp  x4, x5, [x3, #0x60]
+            0xD65F03C0,  # ret
+        )
+        expected_fix = b"\x24\x00\x80\x52\x64\x20\x00\x39"
+    funcs = [
+        (b"google3/third_party/jetski/language_server/auth_client/authclient.(*PersonalAuthValidator).Validate", 0, len(fn_code)),
+    ]
+    return funcs, fn_code, 0, expected_fix
 
 
 class SignatureAndFormatTests(unittest.TestCase):
-    def test_current_signatures_recognize_original_patched_and_reject_wrong_registers(self):
-        fixtures = (
-            (manager.CLI_GATE, manager.CLI_GATE_X64, 9, CLI_X64_BYTES),
-            (manager.CLI_GATE, manager.CLI_GATE_ARM64, 8, CLI_ARM64_BYTES),
-            (manager.MANAGER_GATE, manager.MANAGER_GATE_X64, 0, MANAGER_X64_BYTES),
-            (manager.MANAGER_GATE, manager.MANAGER_GATE_ARM64, 0, MANAGER_ARM64_BYTES),
-            (manager.EXTENSION_GATE, manager.MANAGER_GATE_X64, 0, MANAGER_X64_BYTES),
-            (manager.EXTENSION_GATE, manager.MANAGER_GATE_ARM64, 0, MANAGER_ARM64_BYTES),
+    def test_current_signatures_recognize_original_patched_and_reject_invalid(self):
+        # Verify PE, ELF, and Mach-O gopclntab resolution for x64 and arm64.
+        builders = (
+            ("pe", "x64", lambda f, c: (_minimal_go_pe(f, c, 0x8664), 0x200)),
+            ("pe", "arm64", lambda f, c: (_minimal_go_pe(f, c, 0xAA64), 0x200)),
+            ("elf", "x64", lambda f, c: (_minimal_go_elf(f, c, 0x3E), 0x100)),
+            ("elf", "arm64", lambda f, c: (_minimal_go_elf(f, c, 0xB7), 0x100)),
+            ("macho", "x64", lambda f, c: (_minimal_go_macho(f, c, 0x01000007), 0x200)),
+            ("macho", "arm64", lambda f, c: (_minimal_go_macho(f, c, 0x0100000C), 0x200)),
         )
-        for multi, gate, offset, source in fixtures:
-            with self.subTest(target=multi.desc, arch=gate.arch):
-                self.assertEqual(multi.resolve(source, arch=gate.arch), ("unpatched", offset, gate))
-                patched = source[:offset] + gate.fix + source[offset + len(gate.fix):]
-                self.assertEqual(multi.resolve(patched, arch=gate.arch), ("patched", offset, gate))
+        for fmt, arch, build in builders:
+            cli_funcs, cli_code, cli_rel, cli_fix = _go_cli_fixture(arch)
+            val_funcs, val_code, val_rel, val_fix = _go_validator_fixture(arch)
+            for multi, funcs, code, rel, expected_fix in (
+                (manager.CLI_GATE, cli_funcs, cli_code, cli_rel, cli_fix),
+                (manager.MANAGER_GATE, val_funcs, val_code, val_rel, val_fix),
+                (manager.EXTENSION_GATE, val_funcs, val_code, val_rel, val_fix),
+            ):
+                with self.subTest(fmt=fmt, arch=arch, target=multi.desc):
+                    img, text_off = build(funcs, code)
+                    off = text_off + rel
+                    state, got_off, spec = multi.resolve(img, ((text_off, text_off + len(code)),), arch=arch)
+                    self.assertEqual((state, got_off, spec.fix), ("unpatched", off, expected_fix))
+                    patched = img[:off] + spec.fix + img[off + len(spec.fix):]
+                    state2, got_off2, spec2 = multi.resolve(patched, ((text_off, text_off + len(code)),), arch=arch)
+                    self.assertEqual((state2, got_off2, spec2), ("patched", off, spec))
+
+        # Verify register and stack-offset resilience (e.g., disp8 [rsp+0x78] and w3/x0 [sp,#0x80]).
+        alt_x64 = bytes.fromhex("80780800740d488b54247848895060") + b"\x90" * 4 + b"\xc3"
+        self.assertEqual(manager._scan_validator_x64_code(alt_x64, 0), ("unpatched", 0, b"\xc6\x40\x08\x01\x90\x90"))
+        alt_arm64 = struct.pack("<IIIII", 0x39402003, 0x36000063, 0xA94813E3, 0xA9061003, 0xD65F03C0)
+        self.assertEqual(
+            manager._scan_validator_arm64_code(alt_arm64, 0),
+            ("unpatched", 0, b"\x23\x00\x80\x52\x03\x20\x00\x39"),
+        )
+
+        # Reject mismatched registers, wrong call/branch targets, or missing gopclntab.
+        bad_arm64_val = struct.pack("<IIIII", 0x39402064, 0x36000065, 0xA94A17E4, 0xA9061464, 0xD65F03C0)
+        with self.assertRaises(manager.SignatureNotFound):
+            manager._scan_validator_arm64_code(bad_arm64_val, 0)
+        _, cli_x64_code, _, _ = _go_cli_fixture("x64")
+        with self.assertRaises(manager.SignatureNotFound):
+            manager._scan_cli_x64_code(cli_x64_code[0x20:], 0x20, 0x10)  # wrong IneligibilityFromResult target
+        _, cli_arm_code, _, _ = _go_cli_fixture("arm64")
+        with self.assertRaises(manager.SignatureNotFound):
+            manager._scan_cli_arm64_code(cli_arm_code[0x20:], 0x20, 0x10)
+        with self.assertRaises(manager.SignatureNotFound):
+            manager.CLI_GATE.resolve(_minimal_pe(code=b"\x90" * 32), arch="x64")
 
         token = bytes.fromhex("c39400d0 63c83d91 a40380d2 e39306a9 e0230191 e10740b2 e20301aa 4791ac97 e18303a9")
         tgate = manager.DESKTOP_TOKEN_GATE_ARM64
@@ -174,14 +354,6 @@ class SignatureAndFormatTests(unittest.TestCase):
         self.assertEqual(tgate.find(token[:8] + tgate.fix + token[12:])[0], "patched")
         with self.assertRaises(manager.SignatureAmbiguous):
             tgate.find(token + token)
-
-        for gate, bad_hex in (
-            (manager.CLI_GATE, "421800b5a00b00b402204039620b003738ccfe97e05300f9e12f00f9e0037cb2"),
-            (manager.MANAGER_GATE, "64204039a5010036e4174aa9641406a9"),
-            (manager.EXTENSION_GATE, "64204039a5010036e4174aa9641406a9"),
-        ):
-            with self.subTest(bad_arm64=gate.desc), self.assertRaises(manager.SignatureNotFound):
-                gate.resolve(bytes.fromhex(bad_hex), arch="arm64")
 
     def test_gate_uniqueness_and_architecture_routing(self):
         gate = manager.Gate(b"ORIG", b"DONE", b"DONE")
@@ -307,7 +479,8 @@ class CliAndWrapperTests(unittest.TestCase):
             lin_script = os.path.join(tmp, "usr_lib", "other.sh")
             os.makedirs(os.path.dirname(lin_wrapper))
             os.makedirs(os.path.dirname(lin_bin))
-            orig_elf = _minimal_elf(code=CLI_X64_BYTES)
+            cli_funcs, cli_code, _, _ = _go_cli_fixture("x64")
+            orig_elf = _minimal_go_elf(cli_funcs, cli_code, machine=0x3E)
             _write(lin_bin, orig_elf)
             _write(lin_script, b"#!/bin/sh\nexit 0\n")
             lin_shell = lin_bin.replace(os.sep, "/")
@@ -370,11 +543,15 @@ class CliAndWrapperTests(unittest.TestCase):
 class TransactionAndBackupTests(unittest.TestCase):
     @staticmethod
     def _shared_binary(arch="x64"):
+        cli_funcs, cli_code, _, _ = _go_cli_fixture(arch)
+        val_funcs, val_code, _, _ = _go_validator_fixture(arch)
+        pad = (len(cli_code) + 0x1F) & ~0x1F
+        val_base = pad
+        code = cli_code.ljust(val_base, b"\x90" if arch == "x64" else b"\x00") + val_code
+        funcs = list(cli_funcs) + [(n, s + val_base, e + val_base) for n, s, e in val_funcs]
         if arch == "arm64":
-            code = CLI_ARM64_BYTES + b"\x00" * 8 + MANAGER_ARM64_BYTES
-            return bytearray(_minimal_macho(cputype=0x0100000C, code=code))
-        code = CLI_X64_BYTES + b"\x90" * 7 + MANAGER_X64_BYTES
-        return bytearray(_minimal_pe(code=code))
+            return bytearray(_minimal_go_macho(funcs, code, cputype=0x0100000C))
+        return bytearray(_minimal_go_pe(funcs, code, machine=0x8664))
 
     def test_binary_and_ide_patch_verify_rollback_and_restore(self):
         gate = manager.Gate(b"ORIG", b"DONE", b"DONE")
@@ -460,7 +637,11 @@ class TransactionAndBackupTests(unittest.TestCase):
                 self.assertEqual(f.read(), updated)
 
             # Failed second gate rolls back to first-gate state and preserves pristine backup
-            with mock.patch.object(manager.CLI_GATE_X64, "fix", b"\x90" * len(manager.CLI_GATE_X64.fix)):
+            orig_scanner = manager.CLI_GATE_X64.scanner
+            def bad_scanner(data, pcln, ranges):
+                st, off, _ = orig_scanner(data, pcln, ranges)
+                return st, off, b"\x90\x90\x90\x90"
+            with mock.patch.object(manager.CLI_GATE_X64, "scanner", side_effect=bad_scanner):
                 with open(path, "rb") as f:
                     after_ext = f.read()
                 self.assertEqual(manager.run("patch", ["cli"], {"cli": path}), 1)
@@ -495,7 +676,8 @@ class TransactionAndBackupTests(unittest.TestCase):
         # Target mutated after backup is rejected before write
         with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
             path = os.path.join(tmp, "agy.exe")
-            original = _minimal_pe(code=MANAGER_X64_BYTES)
+            val_funcs, val_code, _, _ = _go_validator_fixture("x64")
+            original = _minimal_go_pe(val_funcs, val_code, machine=0x8664)
             _write(path, original)
             real_backup = manager.make_backup
             def tamper(*args, **kwargs):
@@ -509,13 +691,19 @@ class TransactionAndBackupTests(unittest.TestCase):
                 self.assertEqual(f.read(), original)
 
         # Unsupported or ambiguous ARM64 extension refused before write or backup
-        fix = manager.MANAGER_GATE_ARM64.fix
-        patched_arm = fix + MANAGER_ARM64_BYTES[len(fix):]
-        for code in (MANAGER_X64_BYTES, MANAGER_ARM64_BYTES * 2, MANAGER_ARM64_BYTES + patched_arm):
-            with (self.subTest(arm64_bad=len(code)), tempfile.TemporaryDirectory() as tmp,
+        val_x64_funcs, val_x64_code, _, _ = _go_validator_fixture("x64")
+        val_arm_funcs, val_arm_code, _, val_arm_fix = _go_validator_fixture("arm64")
+        patched_arm = val_arm_fix + val_arm_code[len(val_arm_fix):]
+        val_sym = val_arm_funcs[0][0]
+        bad_arm64_images = (
+            _minimal_go_macho(val_x64_funcs, val_x64_code, cputype=0x0100000C),
+            _minimal_go_macho([(val_sym, 0, len(val_arm_code) * 2)], val_arm_code * 2, cputype=0x0100000C),
+            _minimal_go_macho([(val_sym, 0, len(val_arm_code) * 2)], val_arm_code + patched_arm, cputype=0x0100000C),
+        )
+        for idx, original in enumerate(bad_arm64_images):
+            with (self.subTest(arm64_bad=idx), tempfile.TemporaryDirectory() as tmp,
                   contextlib.redirect_stdout(io.StringIO())):
                 path = os.path.join(tmp, "agy")
-                original = _minimal_macho(cputype=0x0100000C, code=code)
                 _write(path, original)
                 self.assertEqual(manager.main(["patch", "extension", "--path-extension", path]), 1)
                 self.assertFalse(os.path.exists(path + manager.BAK))
@@ -895,11 +1083,18 @@ class DesktopProfileTests(unittest.TestCase):
               mock.patch.object(manager, "_mac_prepare_signature_backup"),
               contextlib.redirect_stdout(io.StringIO())):
             _, server, _ = self.fixture(tmp)
-            original = self.token_binary()
-            original[0x240:0x250] = MANAGER_ARM64_BYTES
-            struct.pack_into("<Q", original, 32 + 72 + 40, 0x50)
+            val_funcs, val_code, _, val_fix = _go_validator_fixture("arm64")
+            token_code = bytes.fromhex("03000090 63c83d91 a40380d2 e39306a9 e0230191 e10740b2 e20301aa 4791ac97 e18303a9")
+            combined_code = token_code.ljust(0x40, b"\x00") + val_code
+            val_off_in_text = 0x40
+            funcs = [(val_funcs[0][0], val_off_in_text, val_off_in_text + len(val_code))]
+            original = bytearray(_minimal_go_macho(funcs, combined_code, cputype=0x0100000C))
+            if len(original) < 0x1000:
+                original.extend(b"\0" * (0x1000 - len(original)))
+            struct.pack_into("<QQQQ", original, 32 + 24, 0, len(original), 0, len(original))
+            original[0xf72:0xf72 + 29] = b"jetski-standalone-oauth-token"
             patched = bytearray(original)
-            patched[0x240:0x248] = manager.MANAGER_GATE_ARM64.fix
+            patched[0x240:0x240 + len(val_fix)] = val_fix
             _write(server, patched)
             _write(server + manager.BAK, original)
             self.assertEqual(manager.desktop_profile_create("work", {"manager": server}), 0)
