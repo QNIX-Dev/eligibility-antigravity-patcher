@@ -139,18 +139,16 @@ CLI_ARM64_BYTES = bytes.fromhex(
     "411800b5a00b00b402204039620b003738ccfe97e05300f9e12f00f9e0037cb2"
 )
 MANAGER_X64_BYTES = bytes.fromhex(
-    # Manager 2.38.0 Windows x64, offset 0x33865f4, SHA256
-    # 4faa9277c25164c81036012c6aa1c8ebfa49e1aa482f51a0ba64cd5ef0bf9fd4.
-    "80780800743e488b54247848895060"
+    # Manager 2.40.0 Windows x64 (0x23be580, SHA256
+    # 9120f81fc34ad378eabe75d378384c25397c9d8c1a58cc0de1538afad9e49489) &
+    # Extension agy 1.5.30 Windows x64 (0x3240500).
+    "807808007447488b94249000000048895060"
 )
 MANAGER_ARM64_BYTES = bytes.fromhex(
-    # Manager 2.38.0 Windows ARM64 (0x2dc6a4c) & Extension agy 1.5.28 macOS ARM64 (0x28bc688).
-    "03204039a3010036e31348a9031006a9"
-)
-EXTENSION_X64_BYTES = bytes.fromhex(
-    # Extension 1.14.0 / agy 1.5.28 Windows x64, offset 0x3137ffc, SHA256
-    # 6d37dca0411c925695687eadc38aa414693fa4ac6f8d91db82b768c2dd600b02.
-    "80780800743b488b54247048895060"
+    # Manager 2.40.0 Windows ARM64 (0x2048c9c, SHA256
+    # e085df637f406fe0c30182abda092be5bd073d4b3ccaf766f8882d449cdd1935) &
+    # Extension agy 1.5.30 macOS ARM64 (0x2992ddc).
+    "64204039a4010036e4174aa9641406a9"
 )
 
 
@@ -161,7 +159,7 @@ class SignatureAndFormatTests(unittest.TestCase):
             (manager.CLI_GATE, manager.CLI_GATE_ARM64, 8, CLI_ARM64_BYTES),
             (manager.MANAGER_GATE, manager.MANAGER_GATE_X64, 0, MANAGER_X64_BYTES),
             (manager.MANAGER_GATE, manager.MANAGER_GATE_ARM64, 0, MANAGER_ARM64_BYTES),
-            (manager.EXTENSION_GATE, manager.EXTENSION_GATE_X64, 0, EXTENSION_X64_BYTES),
+            (manager.EXTENSION_GATE, manager.MANAGER_GATE_X64, 0, MANAGER_X64_BYTES),
             (manager.EXTENSION_GATE, manager.MANAGER_GATE_ARM64, 0, MANAGER_ARM64_BYTES),
         )
         for multi, gate, offset, source in fixtures:
@@ -179,8 +177,8 @@ class SignatureAndFormatTests(unittest.TestCase):
 
         for gate, bad_hex in (
             (manager.CLI_GATE, "421800b5a00b00b402204039620b003738ccfe97e05300f9e12f00f9e0037cb2"),
-            (manager.MANAGER_GATE, "03204039a4010036e31348a9031006a9"),
-            (manager.EXTENSION_GATE, "03204039a4010036e31348a9031006a9"),
+            (manager.MANAGER_GATE, "64204039a5010036e4174aa9641406a9"),
+            (manager.EXTENSION_GATE, "64204039a5010036e4174aa9641406a9"),
         ):
             with self.subTest(bad_arm64=gate.desc), self.assertRaises(manager.SignatureNotFound):
                 gate.resolve(bytes.fromhex(bad_hex), arch="arm64")
@@ -375,7 +373,7 @@ class TransactionAndBackupTests(unittest.TestCase):
         if arch == "arm64":
             code = CLI_ARM64_BYTES + b"\x00" * 8 + MANAGER_ARM64_BYTES
             return bytearray(_minimal_macho(cputype=0x0100000C, code=code))
-        code = CLI_X64_BYTES + b"\x90" * 7 + EXTENSION_X64_BYTES
+        code = CLI_X64_BYTES + b"\x90" * 7 + MANAGER_X64_BYTES
         return bytearray(_minimal_pe(code=code))
 
     def test_binary_and_ide_patch_verify_rollback_and_restore(self):
@@ -497,7 +495,7 @@ class TransactionAndBackupTests(unittest.TestCase):
         # Target mutated after backup is rejected before write
         with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
             path = os.path.join(tmp, "agy.exe")
-            original = _minimal_pe(code=EXTENSION_X64_BYTES)
+            original = _minimal_pe(code=MANAGER_X64_BYTES)
             _write(path, original)
             real_backup = manager.make_backup
             def tamper(*args, **kwargs):
@@ -513,7 +511,7 @@ class TransactionAndBackupTests(unittest.TestCase):
         # Unsupported or ambiguous ARM64 extension refused before write or backup
         fix = manager.MANAGER_GATE_ARM64.fix
         patched_arm = fix + MANAGER_ARM64_BYTES[len(fix):]
-        for code in (EXTENSION_X64_BYTES, MANAGER_ARM64_BYTES * 2, MANAGER_ARM64_BYTES + patched_arm):
+        for code in (MANAGER_X64_BYTES, MANAGER_ARM64_BYTES * 2, MANAGER_ARM64_BYTES + patched_arm):
             with (self.subTest(arm64_bad=len(code)), tempfile.TemporaryDirectory() as tmp,
                   contextlib.redirect_stdout(io.StringIO())):
                 path = os.path.join(tmp, "agy")
