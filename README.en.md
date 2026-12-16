@@ -251,7 +251,7 @@ The Google Antigravity extension runs the downloaded `agy` binary with `--hub` a
 
 Profile switching is fully offline and does not call standard logout endpoints (which would revoke tokens on the server).
 
-1. **Storage Separation:** CLI + Manager + Extension tokens reside in Windows Credential Manager under `gemini:antigravity`. IDE tokens are read from the VS Code global SQLite DB `state.vscdb` (under `antigravityUnifiedStateSync.*` keys).
+1. **Storage Separation:** CLI + Manager + Extension tokens reside in Windows Credential Manager under `gemini:antigravity` or `gemini:antigravity-unified` (tracked via Antigravity 2.41+'s `~/.gemini/antigravity-unified-session` slot marker). IDE tokens are read from the VS Code global SQLite DB `state.vscdb` (under `antigravityUnifiedStateSync.*` keys).
 2. **Secure Persistence:** On `save`, active credentials are read, encoded, and saved back to Windows Credential Manager under unique prefixed names: `agy-manager:account:cli-manager:<name>` or `agy-manager:account:ide:<name>`.
 3. **Blob Size Limit Bypass:** generic credentials in Credential Manager are limited to 2560 bytes, but the IDE's JSON state can exceed 8 KB. IDE profiles are automatically sharded into 2000-byte pieces and stored as indexed entries (`.../<index>`).
 4. **Syncing and Lock Prevention:** Before writing a new profile, the active session is automatically synced to preserve any rotated session keys.

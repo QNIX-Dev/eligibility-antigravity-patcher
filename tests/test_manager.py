@@ -1226,6 +1226,67 @@ class AccountAndUsageTests(unittest.TestCase):
             with self.subTest(case=case), mock.patch.object(manager, "cred_read", return_value=raw_live):
                 self.assertEqual(manager.current_account("cli-manager", profiles), expected)
 
+    def test_cli_manager_unified_credential_slots(self):
+        legacy_raw = base64.b64decode(self._bundle(refresh_token="legacy-rt")["cred"])
+        unified_raw = base64.b64decode(self._bundle(refresh_token="unified-rt")["cred"])
+        with tempfile.TemporaryDirectory() as tmp:
+            flag = os.path.join(tmp, "antigravity-unified-session")
+            store: dict[str, tuple[bytes, str]] = {}
+
+            def fake_read(target):
+                entry = store.get(target)
+                return entry[0] if entry else None
+
+            def fake_write(target, blob, user):
+                store[target] = (blob, user)
+
+            def fake_delete(target):
+                return store.pop(target, None) is not None
+
+            with (mock.patch.object(manager, "_unified_session_flag_path", return_value=flag),
+                  mock.patch.object(manager, "cred_read", side_effect=fake_read),
+                  mock.patch.object(manager, "cred_write", side_effect=fake_write),
+                  mock.patch.object(manager, "cred_delete", side_effect=fake_delete),
+                  mock.patch.object(manager, "_accounts_busy", return_value=[]),
+                  mock.patch.object(manager, "current_account", return_value=None),
+                  contextlib.redirect_stdout(io.StringIO())):
+                # Only unified credential exists (even if marker absent) -> snapshot finds it.
+                store[manager.CRED_UNIFIED_TARGET] = (unified_raw, manager.CRED_UNIFIED_USER)
+                snap_unified = manager._snapshot("cli-manager")
+                self.assertEqual(snap_unified.get("cred_target"), manager.CRED_UNIFIED_TARGET)
+                self.assertEqual(base64.b64decode(snap_unified["cred"]), unified_raw)
+
+                # Both slots exist -> marker selects active slot (mirroring slottedTokenStorage).
+                store[manager.CRED_TARGET] = (legacy_raw, manager.CRED_USER)
+                self.assertEqual(base64.b64decode(manager._snapshot("cli-manager")["cred"]), legacy_raw)
+                self.assertNotIn("cred_target", manager._snapshot("cli-manager"))
+                with open(flag, "wb"):
+                    pass
+                self.assertEqual(base64.b64decode(manager._snapshot("cli-manager")["cred"]), unified_raw)
+
+                # Apply legacy bundle (without cred_target, backwards-compatible) -> clears unified + marker.
+                legacy_bundle = self._bundle(refresh_token="legacy-rt")
+                manager._apply("cli-manager", legacy_bundle)
+                self.assertEqual(store, {manager.CRED_TARGET: (legacy_raw, manager.CRED_USER)})
+                self.assertFalse(os.path.exists(flag))
+
+                # Apply unified bundle -> writes unified slot, creates marker, removes legacy slot.
+                manager._apply("cli-manager", snap_unified)
+                self.assertEqual(store, {manager.CRED_UNIFIED_TARGET: (unified_raw, manager.CRED_UNIFIED_USER)})
+                self.assertTrue(os.path.exists(flag))
+
+                # Unknown cred_target in bundle never writes to an arbitrary target.
+                manager._apply("cli-manager", {**legacy_bundle, "cred_target": "arbitrary:target"})
+                self.assertEqual(list(store), [manager.CRED_TARGET])
+
+                # Logout clears both slots and marker.
+                store[manager.CRED_UNIFIED_TARGET] = (unified_raw, manager.CRED_UNIFIED_USER)
+                with open(flag, "wb"):
+                    pass
+                self.assertEqual(manager.acct_logout("cli-manager"), 0)
+                self.assertEqual(store, {})
+                self.assertFalse(os.path.exists(flag))
+
     def test_quota_schema_deduplication_and_platform_guard(self):
         for resp in (self._aicode_summary(), self._summary(), {"response": self._summary()}):
             groups = manager._parse_usage(resp)
@@ -1258,8 +1319,15 @@ class AccountAndUsageTests(unittest.TestCase):
     def test_oauth_refresh_and_safe_failures(self):
         ide = {"ide": {manager.IDE_KEYS[0]: manager._enc(self._ide_oauth(b"w:1//fixture-refresh_123\xff"))}}
         refreshed = {"access_token": "fixture-new-access"}
+        unified_expired = {
+            **self._bundle(expiry="2000-01-01T00:00:00Z"),
+            "cred_target": manager.CRED_UNIFIED_TARGET,
+        }
+        unified_403 = {**self._bundle(), "cred_target": manager.CRED_UNIFIED_TARGET}
         cases = (
             ("expired CLI", "cli-manager", self._bundle(expiry="2000-01-01T00:00:00Z"), [refreshed, self._summary()], False),
+            ("expired unified CLI", "cli-manager", unified_expired, [refreshed, self._summary()], False),
+            ("unified CLI 403 downscope", "cli-manager", unified_403, [manager._UsageHTTPError(403), refreshed, self._summary()], False),
             ("saved IDE", "ide", ide, [refreshed, self._summary()], False),
             ("401 retry", "cli-manager", self._bundle(), [manager._UsageHTTPError(401), refreshed, self._summary()], False),
             ("403 fail", "cli-manager", self._bundle(), [manager._UsageHTTPError(403)], True),
@@ -1267,7 +1335,9 @@ class AccountAndUsageTests(unittest.TestCase):
         )
         with (mock.patch.object(manager, "cred_write", side_effect=AssertionError("unexpected write")),
               mock.patch.object(manager, "profile_save", side_effect=AssertionError("unexpected save")),
-              mock.patch.object(manager, "ide_write", side_effect=AssertionError("unexpected write"))):
+              mock.patch.object(manager, "ide_write", side_effect=AssertionError("unexpected write")),
+              mock.patch.object(manager, "_unified_oauth_client",
+                                return_value=("fixture-unified-id", "fixture-unified-secret"))):
             for name, target, bundle, responses, failed in cases:
                 with self.subTest(case=name), mock.patch.object(manager, "_usage_post", side_effect=responses) as post:
                     before = json.dumps(bundle)
@@ -1277,7 +1347,18 @@ class AccountAndUsageTests(unittest.TestCase):
                     else:
                         self.assertEqual(len(manager._profile_usage(target, bundle)), 2)
                         self.assertEqual(post.call_args, mock.call(manager._USAGE_URL, {}, "fixture-new-access"))
+                        if bundle.get("cred_target") == manager.CRED_UNIFIED_TARGET:
+                            oauth_calls = [c for c in post.call_args_list if c.args[0] == manager._USAGE_OAUTH_URL]
+                            self.assertEqual(len(oauth_calls), 1)
+                            body = oauth_calls[0].args[1].decode("ascii")
+                            self.assertIn("client_id=fixture-unified-id", body)
+                            self.assertIn("scope=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Faicode", body)
                     self.assertEqual(json.dumps(bundle), before)
+            with (mock.patch.object(manager, "_unified_oauth_client", return_value=None),
+                  mock.patch.object(manager, "_usage_post") as post,
+                  self.assertRaises(manager.UsageError)):
+                manager._profile_usage("cli-manager", unified_expired)
+                post.assert_not_called()
             for bad in ({}, {"cred": "bad!"}, self._bundle(access_token="bad\nheader", refresh_token=None)):
                 with mock.patch.object(manager, "_usage_post") as post, self.assertRaises(manager.UsageError):
                     manager._profile_usage("cli-manager", bad)

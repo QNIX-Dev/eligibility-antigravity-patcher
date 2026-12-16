@@ -2105,6 +2105,13 @@ def ide_patch(path: str) -> bool:
 ACCT_PREFIX = "agy-manager:account:"
 CRED_TARGET = "gemini:antigravity"
 CRED_USER = "antigravity"
+CRED_UNIFIED_TARGET = "gemini:antigravity-unified"
+CRED_UNIFIED_USER = "antigravity-unified"
+_CRED_SLOTS: tuple[tuple[str, str], ...] = (
+    (CRED_TARGET, CRED_USER),
+    (CRED_UNIFIED_TARGET, CRED_UNIFIED_USER),
+)
+_CRED_SLOT_USERS: dict[str, str] = dict(_CRED_SLOTS)
 IDE_KEYS = (
     "antigravityUnifiedStateSync.oauthToken",
     "antigravityUnifiedStateSync.userStatus",
@@ -2260,16 +2267,55 @@ def _dec(encoded: dict[str, Any]) -> Any:
     return base64.b64decode(encoded["b"]) if "b" in encoded else encoded["s"]
 
 
+def _unified_session_flag_path() -> str:
+    """Return Antigravity's slottedTokenStorage unified-session marker path."""
+    return os.path.join(os.path.expanduser("~"), ".gemini", "antigravity-unified-session")
+
+
+def _set_unified_session_flag(enabled: bool) -> None:
+    flag = _unified_session_flag_path()
+    if enabled:
+        os.makedirs(os.path.dirname(flag), exist_ok=True)
+        with open(flag, "ab"):
+            pass
+    else:
+        try:
+            os.remove(flag)
+        except FileNotFoundError:
+            pass
+
+
+def _cli_cred_target(bundle: dict[str, Any]) -> str:
+    target = bundle.get("cred_target")
+    if isinstance(target, str) and target in _CRED_SLOT_USERS:
+        return target
+    return CRED_TARGET
+
+
+def _read_live_cli_cred() -> tuple[str, bytes] | tuple[None, None]:
+    """Read the active CLI/Manager credential, mirroring Antigravity's slottedTokenStorage."""
+    unified_active = os.path.exists(_unified_session_flag_path())
+    order = (CRED_UNIFIED_TARGET, CRED_TARGET) if unified_active else (CRED_TARGET, CRED_UNIFIED_TARGET)
+    for target in order:
+        raw = cred_read(target)
+        if raw:
+            return target, raw
+    return None, None
+
+
 def _snapshot(target_type: str, ide_db: str | None = None) -> dict[str, Any]:
     saved_at = time.strftime("%Y-%m-%d %H:%M:%S")
     if target_type == "cli-manager":
-        cred = cred_read(CRED_TARGET)
-        return {
+        cred_target, cred = _read_live_cli_cred()
+        bundle: dict[str, Any] = {
             "version": 1,
             "type": "cli-manager",
             "saved_at": saved_at,
             "cred": base64.b64encode(cred).decode() if cred else None,
         }
+        if cred_target == CRED_UNIFIED_TARGET:
+            bundle["cred_target"] = cred_target
+        return bundle
     if target_type == "ide":
         return {
             "version": 1,
@@ -2283,7 +2329,13 @@ def _snapshot(target_type: str, ide_db: str | None = None) -> dict[str, Any]:
 def _apply(target_type: str, bundle: dict[str, Any]) -> None:
     if target_type == "cli-manager":
         if bundle.get("cred"):
-            cred_write(CRED_TARGET, base64.b64decode(bundle["cred"]), CRED_USER)
+            target = _cli_cred_target(bundle)
+            user = _CRED_SLOT_USERS[target]
+            cred_write(target, base64.b64decode(bundle["cred"]), user)
+            _set_unified_session_flag(target == CRED_UNIFIED_TARGET)
+            for other, _ in _CRED_SLOTS:
+                if other != target:
+                    cred_delete(other)
     elif target_type == "ide":
         ide_values = {key: _dec(val) for key, val in (bundle.get("ide") or {}).items()}
         if ide_values:
@@ -2625,7 +2677,9 @@ def acct_logout(target_type: str) -> int:
     _sync_current_profile(target_type, current_account(target_type), "first")
 
     if target_type == "cli-manager":
-        cred_delete(CRED_TARGET)
+        for target, _ in _CRED_SLOTS:
+            cred_delete(target)
+        _set_unified_session_flag(False)
         ok(
             "live CLI + Manager + Extension login cleared locally (NOT revoked) - "
             "launch Antigravity, sign into the next account, then `accounts cli-manager save <name>`"
@@ -2659,6 +2713,10 @@ _USAGE_USER_AGENT = "antigravity (aidev_client; cl=999999999)"
 _USAGE_OAUTH_URL = "https://oauth2.googleapis.com/token"
 _USAGE_OAUTH_ID = "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com"
 _USAGE_OAUTH_SECRET = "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"
+_USAGE_UNIFIED_OAUTH_FUNC = b"codeassistclient.UnifiedOAuthConfig"
+_USAGE_UNIFIED_CID_RE = re.compile(rb"^[0-9]+-[a-z0-9]+\.apps\.googleusercontent\.com")
+_USAGE_UNIFIED_SECRET_RE = re.compile(rb"^GOCSPX-[A-Za-z0-9_-]{28}")
+_USAGE_AICODE_SCOPE = "https://www.googleapis.com/auth/aicode"
 _USAGE_TIMEOUT = 15
 _USAGE_MAX_RESPONSE = 1024 * 1024
 
@@ -2729,15 +2787,115 @@ def _usage_token(value: Any) -> str | None:
     return None
 
 
-def _usage_refresh(refresh_token: str | None) -> str:
+def _unified_oauth_from_data(
+    data: bytes | mmap.mmap, ranges: RangeList, arch: str
+) -> tuple[str, str] | None:
+    """Extract Antigravity's installed-app UnifiedOAuthConfig client ID and secret."""
+    pcln = _GoPclntab.parse(data, arch)
+    if pcln is None:
+        return None
+    fn = pcln.find_function(_USAGE_UNIFIED_OAUTH_FUNC, ranges)
+    if fn is None:
+        return None
+    fstart, fend = fn
+    fva = pcln.layout.foff_to_va(fstart)
+    if fva is None:
+        return None
+    code = data[fstart:fend]
+    va_targets: list[int] = []
+    if arch == "x64":
+        for pos in range(len(code) - 7):
+            if code[pos] in (0x48, 0x4C) and code[pos + 1] == 0x8D and (code[pos + 2] & 0xC7) == 0x05:
+                disp = struct.unpack_from("<i", code, pos + 3)[0]
+                va_targets.append(fva + pos + 7 + disp)
+    elif arch == "arm64":
+        adrp_pages: dict[int, int] = {}
+        for pos in range(0, len(code) - 3, 4):
+            insn = struct.unpack_from("<I", code, pos)[0]
+            if (insn & 0x9F000000) == 0x90000000:
+                rd = insn & 0x1F
+                imm = (((insn >> 5) & 0x7FFFF) << 2) | ((insn >> 29) & 0x3)
+                if imm & (1 << 20):
+                    imm -= 1 << 21
+                adrp_pages[rd] = ((fva + pos) & ~0xFFF) + (imm << 12)
+            elif (insn & 0xFFC00000) == 0x91000000:
+                rn = (insn >> 5) & 0x1F
+                if rn in adrp_pages:
+                    va_targets.append(adrp_pages[rn] + ((insn >> 10) & 0xFFF))
+    else:
+        return None
+
+    cids: set[str] = set()
+    secrets: set[str] = set()
+    for va in va_targets:
+        fo = pcln.layout.va_to_foff(va)
+        if fo is None:
+            continue
+        snip = data[fo:fo + 128]
+        cid_match = _USAGE_UNIFIED_CID_RE.match(snip)
+        if cid_match:
+            cids.add(cid_match.group(0).decode("ascii"))
+            continue
+        secret_match = _USAGE_UNIFIED_SECRET_RE.match(snip)
+        if secret_match:
+            secrets.add(secret_match.group(0).decode("ascii"))
+    if len(cids) == 1 and len(secrets) == 1:
+        return next(iter(cids)), next(iter(secrets))
+    return None
+
+
+@functools.lru_cache(maxsize=8)
+def _unified_oauth_from_file(path: str, mtime_ns: int, size: int) -> tuple[str, str] | None:
+    del mtime_ns, size
+    try:
+        ranges, arch = executable_info(path)
+        if arch not in ("x64", "arm64"):
+            return None
+        with open(path, "rb") as file_obj, mmap.mmap(file_obj.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+            return _unified_oauth_from_data(mm, ranges, arch)
+    except (OSError, ValueError):
+        return None
+
+
+def _unified_oauth_client() -> tuple[str, str] | None:
+    seen: set[str] = set()
+    for target in ("manager", "cli", "extension"):
+        path = resolve(target, None)
+        if not path or not os.path.isfile(path):
+            continue
+        key = os.path.normcase(os.path.realpath(path))
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            st = os.stat(path)
+        except OSError:
+            continue
+        result = _unified_oauth_from_file(path, st.st_mtime_ns, st.st_size)
+        if result is not None:
+            return result
+    return None
+
+
+def _usage_refresh(refresh_token: str | None, *, unified: bool = False) -> str:
     if not refresh_token:
         raise UsageError("no usable OAuth token; sign in and save this profile again")
-    payload = urllib.parse.urlencode({
-        "client_id": _USAGE_OAUTH_ID,
-        "client_secret": _USAGE_OAUTH_SECRET,
+    if unified:
+        client = _unified_oauth_client()
+        if client is None:
+            raise UsageError("unified OAuth client unavailable; ensure Antigravity 2.41+ is installed")
+        client_id, client_secret = client
+    else:
+        client_id, client_secret = _USAGE_OAUTH_ID, _USAGE_OAUTH_SECRET
+    form = {
+        "client_id": client_id,
+        "client_secret": client_secret,
         "grant_type": "refresh_token",
         "refresh_token": refresh_token,
-    }).encode("ascii")
+    }
+    if unified:
+        form["scope"] = _USAGE_AICODE_SCOPE
+    payload = urllib.parse.urlencode(form).encode("ascii")
     try:
         result = _usage_post(_USAGE_OAUTH_URL, payload)
     except _UsageHTTPError as exc:
@@ -2824,16 +2982,18 @@ def _parse_usage(response: Any) -> list[dict[str, Any]]:
 
 def _profile_usage(target_type: str, bundle: dict[str, Any]) -> list[dict[str, Any]]:
     access, refresh, expiry = _usage_auth(target_type, bundle)
+    unified = target_type == "cli-manager" and _cli_cred_target(bundle) == CRED_UNIFIED_TARGET
     refreshed = False
     if not access or (expiry is not None and expiry <= time.time() + 30):
-        access = _usage_refresh(refresh)
+        access = _usage_refresh(refresh, unified=unified)
         refreshed = True
     try:
         response = _usage_post(_USAGE_URL, {}, access)
     except _UsageHTTPError as exc:
-        if exc.status != 401 or refreshed or not refresh:
+        retryable = exc.status == 401 or (unified and exc.status == 403)
+        if not retryable or refreshed or not refresh:
             raise
-        response = _usage_post(_USAGE_URL, {}, _usage_refresh(refresh))
+        response = _usage_post(_USAGE_URL, {}, _usage_refresh(refresh, unified=unified))
     return _parse_usage(response)
 
 

@@ -250,7 +250,7 @@ CLI проверяет при запуске поле `hasValidAuth` (байт �
 
 Механизм переключения аккаунтов работает полностью локально и офлайн, не обращаясь к серверам авторизации (штатный выход из приложения инвалидирует токен на стороне сервера).
 
-1. **Разделение хранилищ:** Токены CLI + Manager + Extension берутся из Windows Credential Manager (`gemini:antigravity`). Токены IDE вычитываются из SQLite базы данных VS Code `state.vscdb` (ключи `antigravityUnifiedStateSync.*`).
+1. **Разделение хранилищ:** Токены CLI + Manager + Extension берутся из Windows Credential Manager (`gemini:antigravity` и `gemini:antigravity-unified` с учётом маркера активного слота `~/.gemini/antigravity-unified-session` в Antigravity 2.41+). Токены IDE вычитываются из SQLite базы данных VS Code `state.vscdb` (ключи `antigravityUnifiedStateSync.*`).
 2. **Безопасное хранение:** При сохранении профиля данные шифруются/кодируются и записываются обратно в Credential Manager под уникальным именем с префиксом `agy-manager:account:cli-manager:<name>` или `agy-manager:account:ide:<name>`.
 3. **Обход лимитов размера:** generic-записи в Credential Manager ограничены размером в 2560 байт, в то время как JSON-сессия IDE может превышать 8 КБ. Профили IDE автоматически шардируются на части по 2000 байт и сохраняются в виде пронумерованных записей (`.../<index>`).
 4. **Синхронизация и защита от перезаписи:** Перед применением нового профиля текущий активный профиль автоматически синхронизируется, чтобы сохранить любые ротированные ключи сессии.
