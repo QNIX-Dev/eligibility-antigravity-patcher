@@ -237,34 +237,28 @@ def _minimal_go_macho(funcs, code, cputype=0x0100000C):
 
 
 def _go_cli_fixture(arch="x64"):
-    """Build real CLI 1.5.30 gate instructions + IneligibilityFromResult stub."""
+    """Keep CLI 1.5.32 branch distances and redirect calls to a local stub."""
     inelig = b"\xc3" * 16 if arch == "x64" else b"\xc0\x03\x5f\xd6" * 4
     if arch == "x64":
-        # Real CLI 1.5.30 x64 handleAuthResult.func1 gate with call to IneligibilityFromResult at 0x0.
-        # Function starts at 0x20: test rcx,rcx ; je +0x1b ; cmp byte[rcx+8],0 ; jne +0x11 ;
-        # mov rax,rcx ; call 0x0 ; ... ; eligible target at +0x24.
+        # Linux x64 at 0xd4510ab. Both je and jne target gate start + 0x1d9.
         call_rel = struct.pack("<i", 0 - (0x20 + 27))
         fn_code = (
-            b"\x48\x85\xc9\x0f\x84\x1b\x00\x00\x00"
-            b"\x80\x79\x08\x00\x0f\x85\x11\x00\x00\x00"
-            b"\x48\x89\xc8\xe8" + call_rel + b"\x90" * 16 + b"\xc3"
-        )
+            bytes.fromhex("4885c9 0f84d0010000 80790800 0f85c6010000 4889c8 e8")
+            + call_rel
+            + bytes.fromhex("488b0c24 48898c24a0000000 488b4c2408 48894c2460")
+        ).ljust(0x1D9, b"\x90") + b"\xc3"
         gate_rel = 9
         expected_fix = b"\x48\x85\xc9\x90"
     else:
-        # Real CLI 1.5.30 arm64 handleAuthResult.func1 gate:
-        # cbnz x1,+0x18 ; cbz x0,+0x14 ; ldrb w2,[x0,#8] ; tbnz w2,#0,+0xc ; bl 0x0 ; ret ; ret.
+        # macOS ARM64 at 0x33b2b1c. cbz/tbnz target +0x178 and cbnz targets +0x308.
+        ret = b"\xc0\x03\x5f\xd6"
         bl_ins = 0x94000000 | (((0 - (0x20 + 16)) // 4) & 0x03FFFFFF)
-        fn_code = struct.pack(
-            "<IIIIIII",
-            0xB50000C1,  # cbnz x1, +0x18
-            0xB40000A0,  # cbz  x0, +0x14 (pos 0x18)
-            0x39402002,  # ldrb w2, [x0, #8]
-            0x37000062,  # tbnz w2, #0, +0xc (pos 0x18)
-            bl_ins,      # bl   IneligibilityFromResult
-            0xD65F03C0,
-            0xD65F03C0,
-        )
+        fn_code = (
+            bytes.fromhex("411800b5 a00b00b4 02204039 620b0037")
+            + struct.pack("<I", bl_ins)
+            + bytes.fromhex("e04f00f9 e12f00f9 e0037cb2")
+        ).ljust(0x178, b"\x00") + ret
+        fn_code = fn_code.ljust(0x308, b"\x00") + ret
         gate_rel = 8
         expected_fix = b"\x22\x00\x80\x52"
     code = inelig.ljust(0x20, b"\x90" if arch == "x64" else b"\x00") + fn_code
