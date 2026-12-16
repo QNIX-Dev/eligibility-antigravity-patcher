@@ -2314,16 +2314,66 @@ def _ide_refresh_token(oauth_token_val: str | bytes | None) -> str | None:
     return next(iter(tokens)).decode("utf-8")
 
 
+def _normalize_email(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    email = value.strip().lower()
+    local, sep, domain = email.partition("@")
+    if not sep or not local or not domain or "@" in domain:
+        return None
+    if any(ch.isspace() or ord(ch) <= 32 or ord(ch) >= 127 for ch in email):
+        return None
+    return email
+
+
+def _jwt_email(token: Any) -> str | None:
+    """Extract a verified email claim from a JWT payload without exposing secrets."""
+    if not isinstance(token, str):
+        return None
+    parts = token.split(".")
+    if len(parts) != 3 or not parts[1]:
+        return None
+    try:
+        padded = parts[1] + "=" * (-len(parts[1]) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(padded))
+    except Exception:
+        return None
+    if not isinstance(payload, dict) or payload.get("email_verified") is False:
+        return None
+    return _normalize_email(payload.get("email"))
+
+
+def _cli_cred_object(bundle: dict[str, Any]) -> dict[str, Any] | None:
+    encoded = bundle.get("cred")
+    if not encoded:
+        return None
+    try:
+        obj = json.loads(base64.b64decode(encoded))
+    except Exception:
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
+def _account_email(target_type: str, bundle: dict[str, Any]) -> str | None:
+    """Extract the canonical account email stored in a credential bundle, if any."""
+    if target_type == "cli-manager":
+        obj = _cli_cred_object(bundle)
+        if not obj:
+            return None
+        return (
+            _normalize_email(obj.get("id_token_email"))
+            or _jwt_email(obj.get("id_token"))
+            or _normalize_email(obj.get("email"))
+        )
+    return None
+
+
 def _refresh_token(target_type: str, bundle: dict[str, Any]) -> str | None:
     """Extract the refresh token used to identify a saved profile."""
     if target_type == "cli-manager":
-        encoded = bundle.get("cred")
-        if not encoded:
-            return None
-        try:
-            return json.loads(base64.b64decode(encoded)).get("token", {}).get("refresh_token")
-        except Exception:
-            return None
+        obj = _cli_cred_object(bundle)
+        token = obj.get("token") if obj else None
+        return token.get("refresh_token") if isinstance(token, dict) else None
     if target_type == "ide":
         ide_data = bundle.get("ide") or {}
         token_val = ide_data.get(_IDE_OAUTH_KEY)
@@ -2385,36 +2435,58 @@ def profile_save(target_type: str, name: str, bundle: dict[str, Any]) -> None:
         cred_write(f"{prefix}{name}/{index}", part, name)
 
 
+def _match_saved_account(
+    target_type: str,
+    live: dict[str, Any],
+    profiles: dict[str, dict[str, Any] | None],
+    *,
+    match_access: bool = False,
+) -> str | None:
+    """Match a live login to a saved profile by refresh token, unique email, or access token."""
+    live_refresh = _usage_token(_refresh_token(target_type, live))
+    if live_refresh:
+        for name, bundle in profiles.items():
+            if bundle and _refresh_token(target_type, bundle) == live_refresh:
+                return name
+    live_email = _account_email(target_type, live)
+    if live_email:
+        email_matches = [
+            name
+            for name, bundle in profiles.items()
+            if bundle and _account_email(target_type, bundle) == live_email
+        ]
+        if len(email_matches) == 1:
+            return email_matches[0]
+    if match_access and not live_refresh:
+        try:
+            live_access = _usage_auth(target_type, live)[0]
+        except UsageError:
+            live_access = None
+        if live_access:
+            for name, bundle in profiles.items():
+                if not bundle:
+                    continue
+                try:
+                    if _usage_auth(target_type, bundle)[0] == live_access:
+                        return name
+                except UsageError:
+                    pass
+    return None
+
+
 def current_account(
     target_type: str, profiles: dict[str, dict[str, Any] | None] | None = None
 ) -> str | None:
-    """Match the live refresh token to a saved profile."""
-    if target_type == "cli-manager":
-        live = cred_read(CRED_TARGET)
-        if not live:
-            return None
-        try:
-            refresh_token = json.loads(live).get("token", {}).get("refresh_token")
-        except Exception:
-            return None
-    elif target_type == "ide":
-        db = _ide_state_db()
-        if not db:
-            return None
-        live_oauth = ide_read(db).get(_IDE_OAUTH_KEY)
-        if not live_oauth:
-            return None
-        refresh_token = _ide_refresh_token(live_oauth)
-    else:
+    """Match the live login to a saved profile."""
+    if target_type not in ("cli-manager", "ide"):
         return None
-
-    if not refresh_token:
+    live = _usage_live_bundle(target_type)
+    if live is None:
+        return None
+    if not (_usage_token(_refresh_token(target_type, live)) or _account_email(target_type, live)):
         return None
     loaded = profile_bundles(target_type) if profiles is None else profiles
-    for name, bundle in loaded.items():
-        if bundle and _refresh_token(target_type, bundle) == refresh_token:
-            return name
-    return None
+    return _match_saved_account(target_type, live, loaded)
 
 
 def _accounts_busy(target_type: str) -> list[str]:
@@ -2787,28 +2859,15 @@ def _usage_profiles(
     profiles: dict[str, dict[str, Any] | None] | None = None,
 ) -> tuple[dict[str | None, dict[str, Any] | None], str | None]:
     """Read the live login once; None is a collision-free key for an unsaved login."""
-    resolved: dict[str | None, dict[str, Any] | None] = dict(
-        profile_bundles(target_type) if profiles is None else profiles
-    )
+    loaded = profile_bundles(target_type) if profiles is None else profiles
+    resolved: dict[str | None, dict[str, Any] | None] = dict(loaded)
     live = _usage_live_bundle(target_type)
     if live is None:
         return resolved, None
-    refresh = _usage_token(_refresh_token(target_type, live))
-    try:
-        access = _usage_auth(target_type, live)[0] if not refresh else None
-    except UsageError:
-        access = None
-    for name, bundle in resolved.items():
-        if not bundle:
-            continue
-        if refresh and _refresh_token(target_type, bundle) == refresh:
-            return resolved, name
-        if access:
-            try:
-                if _usage_auth(target_type, bundle)[0] == access:
-                    return resolved, name
-            except UsageError:
-                pass
+    matched = _match_saved_account(target_type, live, loaded, match_access=True)
+    if matched is not None:
+        resolved[matched] = live
+        return resolved, matched
     return {None: live, **resolved}, None
 
 
@@ -2901,7 +2960,14 @@ def acct_usage(target_type: str, name: str | None = None) -> int:
             warn(f"no saved account '{name}' (see 'accounts {target_type} list')")
             return 1
         profiles = {name: loaded}
-        current = current_account(target_type, {name: loaded})
+        live = _usage_live_bundle(target_type)
+        current = (
+            _match_saved_account(target_type, live, {name: loaded}, match_access=True)
+            if live is not None
+            else None
+        )
+        if current == name and live is not None:
+            profiles[name] = live
     if not profiles:
         info("no active login or saved accounts - log in to Antigravity first")
         return 0

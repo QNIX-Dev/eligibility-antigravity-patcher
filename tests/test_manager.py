@@ -1138,11 +1138,20 @@ class DesktopProfileTests(unittest.TestCase):
 
 class AccountAndUsageTests(unittest.TestCase):
     @staticmethod
-    def _bundle(**fields):
+    def _bundle(extra=None, **fields):
         token = {"access_token": "fixture-access", "refresh_token": "fixture-refresh",
                  "expiry": "2030-01-01T00:00:00Z"}
         token.update(fields)
-        return {"cred": base64.b64encode(json.dumps({"token": token}).encode()).decode()}
+        payload = {"token": token}
+        if extra:
+            payload.update(extra)
+        return {"cred": base64.b64encode(json.dumps(payload).encode()).decode()}
+
+    @staticmethod
+    def _jwt(claims):
+        head = base64.urlsafe_b64encode(b'{"alg":"RS256"}').rstrip(b"=").decode()
+        body = base64.urlsafe_b64encode(json.dumps(claims).encode()).rstrip(b"=").decode()
+        return f"{head}.{body}.sig"
 
     @staticmethod
     def _ide_oauth(*payloads):
@@ -1196,6 +1205,27 @@ class AccountAndUsageTests(unittest.TestCase):
         self.assertIsNone(manager._ide_refresh_token(
             self._ide_oauth(b"a:1//fixture-refresh-token_one\xff", b"b:1//fixture-refresh-token_two\xff")))
 
+        saved_jwt = self._bundle({"id_token": self._jwt({"email": "User@Example.com", "email_verified": True})},
+                                 refresh_token="old-rt")
+        saved_dup = self._bundle({"id_token_email": "user@example.com"}, refresh_token="dup-rt")
+        saved_unverified = self._bundle({"id_token": self._jwt({"email": "user@example.com", "email_verified": False})},
+                                        refresh_token="unv-rt")
+        saved_bad_jwt = self._bundle({"id_token": "not-a-jwt"}, refresh_token="bad-rt")
+        live_rotated = base64.b64decode(
+            self._bundle({"id_token_email": "user@example.com"}, refresh_token="new-rt")["cred"]
+        )
+        match_cases = (
+            ("rotated token matches unique jwt email", {"personal": saved_jwt}, live_rotated, "personal"),
+            ("exact refresh token beats shared email", {"a": saved_jwt, "b": saved_dup},
+             base64.b64decode(saved_dup["cred"]), "b"),
+            ("ambiguous duplicate email stays unsaved", {"a": saved_jwt, "b": saved_dup}, live_rotated, None),
+            ("unverified jwt email rejected", {"unv": saved_unverified}, live_rotated, None),
+            ("malformed jwt rejected", {"bad": saved_bad_jwt}, live_rotated, None),
+        )
+        for case, profiles, raw_live, expected in match_cases:
+            with self.subTest(case=case), mock.patch.object(manager, "cred_read", return_value=raw_live):
+                self.assertEqual(manager.current_account("cli-manager", profiles), expected)
+
     def test_quota_schema_deduplication_and_platform_guard(self):
         for resp in (self._aicode_summary(), self._summary(), {"response": self._summary()}):
             groups = manager._parse_usage(resp)
@@ -1207,8 +1237,11 @@ class AccountAndUsageTests(unittest.TestCase):
             with self.assertRaises(manager.UsageError):
                 manager._parse_usage(bad_resp)
 
-        cli = self._bundle()
-        raw_cli = base64.b64decode(cli["cred"])
+        cli = self._bundle({"id_token": self._jwt({"email": "user@example.com", "email_verified": True})},
+                           refresh_token="old-rt")
+        live_cli = self._bundle({"id_token_email": "User@Example.com"},
+                                access_token="live-access", refresh_token="new-rt")
+        raw_cli = base64.b64decode(live_cli["cred"])
         with (mock.patch.object(manager, "profile_bundles", return_value={"personal": cli}) as load,
               mock.patch.object(manager, "cred_read", return_value=raw_cli),
               mock.patch.object(manager, "_profile_usage", return_value=[]) as fetch):
@@ -1216,6 +1249,7 @@ class AccountAndUsageTests(unittest.TestCase):
         self.assertEqual(set(res), {"personal"})
         self.assertTrue(res["personal"]["active"])
         fetch.assert_called_once(); load.assert_called_once_with("cli-manager")
+        self.assertEqual(fetch.call_args.args[1]["cred"], live_cli["cred"])
 
         with mock.patch.object(manager.os, "name", "posix"), mock.patch.object(manager, "profile_bundles") as load:
             self.assertEqual(manager._startup_usage(), {})
