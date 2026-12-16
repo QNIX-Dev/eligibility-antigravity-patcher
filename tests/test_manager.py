@@ -1319,6 +1319,81 @@ class AccountAndUsageTests(unittest.TestCase):
         for secret in ("fixture-access", "fixture-refresh"):
             self.assertNotIn(secret, out.getvalue())
 
+    def test_nonblocking_startup_quota_loader(self):
+        import sys, threading
+
+        started, release = threading.Event(), threading.Event()
+        def slow_fetch():
+            started.set()
+            release.wait(2)
+            return {"cli-manager": {"nikita": {"groups": [], "error": None, "checked_at": 1}}, "_errors": []}
+
+        loader = manager._QuotaLoader(slow_fetch)
+        self.assertTrue(loader.start("Loading account quotas…"))
+        self.assertTrue(started.wait(2))
+        self.assertFalse(loader.start("Duplicate"))
+        usage = {}
+        self.assertFalse(loader.apply_to(usage))
+        loader.discard_stale()
+        release.set()
+        for _ in range(50):
+            if not loader.loading:
+                break
+            threading.Event().wait(0.01)
+        self.assertFalse(loader.apply_to(usage))
+
+        err_loader = manager._QuotaLoader(lambda: (_ for _ in ()).throw(RuntimeError("secret-token")))
+        self.assertTrue(err_loader.start())
+        for _ in range(100):
+            if err_loader.has_pending():
+                break
+            threading.Event().wait(0.01)
+        self.assertTrue(err_loader.apply_to(usage))
+        self.assertEqual(usage, {"_errors": ["could not refresh account quotas"]})
+
+        # Interactive menu opens immediately while startup quotas are still in flight.
+        q_started, q_release = threading.Event(), threading.Event()
+        loaded_usage = {"cli-manager": {"nikita": {"groups": [], "error": None, "checked_at": 1}}, "_errors": []}
+        def gated_usage():
+            q_started.set()
+            q_release.wait(2)
+            return loaded_usage
+
+        panels, rendered_usage = [], []
+        console = mock.MagicMock()
+        fake_q = mock.MagicMock()
+        fake_rich_spinner = mock.MagicMock(Spinner=lambda *a, **k: ("spinner", k.get("text")))
+        fake_rich_text = mock.MagicMock(Text=lambda text="", **k: text)
+
+        def fake_ask(_console, _question, operations=None, on_poll=None):
+            self.assertTrue(q_started.wait(2))
+            self.assertFalse(q_release.is_set())
+            self.assertIsNotNone(on_poll)
+            self.assertEqual(panels, [("spinner", "Loading account quotas…")])
+            self.assertTrue(on_poll())
+            console.invalidate_cache.assert_called()
+            q_release.set()
+            for _ in range(100):
+                if not on_poll():
+                    break
+                threading.Event().wait(0.01)
+            self.assertEqual(rendered_usage, [loaded_usage["cli-manager"]])
+            return "quit"
+
+        with (mock.patch.dict(sys.modules, {
+                "questionary": fake_q,
+                "rich.spinner": fake_rich_spinner,
+                "rich.text": fake_rich_text,
+              }),
+              mock.patch.object(manager.os, "name", "nt"),
+              mock.patch.object(manager, "_startup_usage", side_effect=gated_usage),
+              mock.patch.object(manager, "_tui_run", return_value=({}, {})),
+              mock.patch.object(manager, "_render"),
+              mock.patch.object(manager, "_render_usage_panel", side_effect=lambda _, body: panels.append(body)),
+              mock.patch.object(manager, "_render_usage", side_effect=lambda _, rows, *a: rendered_usage.append(dict(rows))),
+              mock.patch.object(manager, "_tui_ask", side_effect=fake_ask)):
+            self.assertEqual(manager._interactive(console, {}), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

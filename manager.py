@@ -4554,6 +4554,97 @@ def _render_usage(
     )
 
 
+def _render_usage_panel(console: Any, body: Any) -> None:
+    from rich.panel import Panel
+    from rich.text import Text
+
+    console.print(
+        Panel(
+            body,
+            title=Text("Quotas", style="bold white"),
+            title_align="left",
+            border_style="cyan",
+        )
+    )
+
+
+class _QuotaLoader:
+    """Fetch dashboard quotas in a daemon thread without blocking the interactive menu."""
+
+    def __init__(self, fetch: Callable[[], dict[str, Any]] | None = None) -> None:
+        import threading
+
+        self._fetch = fetch
+        self._lock = threading.Lock()
+        self._loading = False
+        self._message = "Loading account quotas…"
+        self._generation = 0
+        self._pending: dict[str, Any] | None = None
+
+    @property
+    def loading(self) -> bool:
+        with self._lock:
+            return self._loading
+
+    @property
+    def message(self) -> str:
+        with self._lock:
+            return self._message
+
+    def has_pending(self) -> bool:
+        with self._lock:
+            return self._pending is not None
+
+    def start(self, message: str = "Refreshing account quotas…") -> bool:
+        import threading
+
+        with self._lock:
+            if self._loading:
+                return False
+            self._loading = True
+            self._message = message
+            self._pending = None
+            self._generation += 1
+            generation = self._generation
+        thread = threading.Thread(
+            target=self._run,
+            args=(generation,),
+            name="agy-quota-loader",
+            daemon=True,
+        )
+        thread.start()
+        return True
+
+    def _run(self, generation: int) -> None:
+        fetch = self._fetch or _startup_usage
+        try:
+            refreshed = fetch()
+        except Exception:
+            refreshed = {"_errors": ["could not refresh account quotas"]}
+        with self._lock:
+            if self._generation == generation:
+                self._pending = refreshed
+                self._loading = False
+
+    def apply_to(self, usage: dict[str, Any]) -> bool:
+        """Apply a finished background result on the main thread; return True if applied."""
+        with self._lock:
+            if self._pending is None:
+                return False
+            refreshed = self._pending
+            self._pending = None
+        usage.clear()
+        usage.update(refreshed)
+        return True
+
+    def discard_stale(self) -> None:
+        """Ignore any in-flight or unapplied fetch started before an account mutation."""
+        with self._lock:
+            self._generation += 1
+            self._pending = None
+            self._loading = False
+
+
 def _reconcile_usage_cache(
     usage: dict[str | None, dict[str, Any]],
     quota_profiles: dict[str | None, dict[str, Any] | None],
@@ -4599,13 +4690,14 @@ def _accounts_submenu(
     qs: Any,
     target_type: str,
     usage: dict[str | None, dict[str, Any]] | None = None,
-) -> None:
+) -> bool:
     import questionary
     from rich.panel import Panel
     from rich.table import Table
 
     label = "CLI + Manager + Extension" if target_type == "cli-manager" else "IDE"
     usage_cache = {} if usage is None else usage
+    changed = False
 
     def load_profiles() -> tuple[
         dict[str, dict[str, Any] | None],
@@ -4624,7 +4716,7 @@ def _accounts_submenu(
         except Exception as exc:
             console.print(f"[bold red]accounts error:[/] {exc}")
             _tui_ask(console, questionary.press_any_key_to_continue("Enter to continue…", style=qs))
-            return
+            return changed
 
         table = Table(box=None, expand=True, pad_edge=False)
         table.add_column("Account", style="bold cyan")
@@ -4663,7 +4755,7 @@ def _accounts_submenu(
             ),
         )
         if action in (None, "back"):
-            return
+            return changed
         console.clear()
         console.rule(f"[bold cyan]{action}[/]")
 
@@ -4675,6 +4767,7 @@ def _accounts_submenu(
                 result["active"] = name == current
             usage_cache.clear()
             usage_cache.update(refreshed)
+            changed = True
             _render_usage(console, usage_cache, label, current)
             if not quota_profiles:
                 console.print("[yellow]No active login or saved accounts.[/]")
@@ -4682,12 +4775,15 @@ def _accounts_submenu(
             name = _tui_ask(console, questionary.text("Name for this account:", style=qs))
             if name and name.strip():
                 _tui_run(console, "Saving account…", acct_save, target_type, name.strip())
+                changed = True
         elif action == "logout":
             _tui_run(console, "Signing out…", acct_logout, target_type)
+            changed = True
         elif action == "use":
             selected = _select_account_name(console, qs, "Switch to:", names, "Nothing saved yet.")
             if selected:
                 _tui_run(console, "Switching account…", acct_use, target_type, selected)
+                changed = True
         elif action == "rename":
             old_name = _select_account_name(
                 console, qs, "Select account to rename:", names, "Nothing saved yet."
@@ -4698,10 +4794,12 @@ def _accounts_submenu(
                     _tui_run(
                         console, "Renaming account…", acct_rename, target_type, old_name, new_name.strip()
                     )
+                    changed = True
         elif action == "rm":
             selected = _select_account_name(console, qs, "Remove:", names, "Nothing to remove.")
             if selected:
                 _tui_run(console, "Removing account…", acct_rm, target_type, selected)
+                changed = True
         _tui_ask(console, questionary.press_any_key_to_continue("Enter to continue…", style=qs))
 
 
@@ -4710,7 +4808,7 @@ def _accounts_menu(
     qs: Any,
     usage: dict[str, Any] | None = None,
     overrides: dict[str, str | None] | None = None,
-) -> None:
+) -> bool:
     import questionary
 
     if sys.platform == "darwin":
@@ -4731,7 +4829,7 @@ def _accounts_menu(
                 ),
             )
             if action in (None, "back"):
-                return
+                return False
             args = [action]
             if action != "list":
                 name = _tui_ask(
@@ -4746,8 +4844,9 @@ def _accounts_menu(
     if os.name != "nt":
         console.print("[yellow]Account management is Windows-only.[/]")
         _tui_ask(console, questionary.press_any_key_to_continue("Enter to continue…", style=qs))
-        return
+        return False
     usage_by_target = {} if usage is None else usage
+    changed = False
     while True:
         console.clear()
         action = _tui_ask(
@@ -4764,8 +4863,9 @@ def _accounts_menu(
             ),
         )
         if action in (None, "back"):
-            return
-        _accounts_submenu(console, qs, action, usage_by_target.setdefault(action, {}))
+            return changed
+        if _accounts_submenu(console, qs, action, usage_by_target.setdefault(action, {})):
+            changed = True
 
 
 class _TuiSessionOutput:
@@ -4857,10 +4957,12 @@ class _TuiAskSession:
         console: _TuiDisplay,
         question: Any,
         operations: dict[str, tuple[str, Callable[[], Any]]],
+        on_poll: Callable[[], bool] | None = None,
     ) -> None:
         self.console = console
         self.question = question
         self.operations = operations
+        self.on_poll = on_poll
         self.app = question.application
         if console.output is not None:
             self.app.output = self.app.renderer.output = console.output
@@ -4925,6 +5027,19 @@ class _TuiAskSession:
             self.loading["display"].invalidate_cache()
             self.app.invalidate()
             await asyncio.sleep(0.08)
+
+    async def _poll_background(self) -> None:
+        import asyncio
+
+        assert self.on_poll is not None
+        while True:
+            await asyncio.sleep(0.08)
+            if self.loading:
+                continue
+            keep_going = self.on_poll()
+            self.app.invalidate()
+            if not keep_going:
+                return
 
     async def _run_operation(self, answer: Any, callback: Callable[[], Any]) -> None:
         import asyncio
@@ -5033,6 +5148,10 @@ class _TuiAskSession:
         self.app.min_redraw_interval = 0.03
         self.app.terminal_size_polling_interval = 0.1
         self.app.exit = functools.partial(self._exit_or_run, indicator)
+        if self.on_poll is not None:
+            self.app.pre_run_callables.append(
+                lambda: self.app.create_background_task(self._poll_background())
+            )
         try:
             return self.question.unsafe_ask()
         except KeyboardInterrupt:
@@ -5043,8 +5162,9 @@ def _tui_ask(
     console: _TuiDisplay,
     question: Any,
     operations: dict[str, tuple[str, Callable[[], Any]]] | None = None,
+    on_poll: Callable[[], bool] | None = None,
 ) -> Any:
-    return _TuiAskSession(console, question, operations or {}).run()
+    return _TuiAskSession(console, question, operations or {}, on_poll=on_poll).run()
 
 
 @contextlib.contextmanager
@@ -5163,21 +5283,53 @@ def _interactive(
         ("selected", "fg:#00ff87 bold"),
         ("answer", "fg:#00ff87 bold"),
     ])
+    usage: dict[str, Any] = {}
+    quota_loader = _QuotaLoader()
+    if os.name == "nt":
+        quota_loader.start("Loading account quotas…")
     paths, status = _tui_run(console, "Scanning installed apps…", scan, overrides)
-    usage: dict[str, Any] = (
-        _tui_run(console, "Refreshing account quotas…", _startup_usage)
-        if os.name == "nt"
-        else {}
-    )
 
     def refresh_status() -> None:
         nonlocal paths, status
         paths, status = scan(overrides)
 
-    def refresh_quotas() -> None:
-        refreshed = _startup_usage()
-        usage.clear()
-        usage.update(refreshed)
+    def render_dashboard() -> None:
+        from rich.spinner import Spinner
+        from rich.text import Text
+
+        quota_loader.apply_to(usage)
+        console.clear()
+        _render(console, paths, status)
+        if os.name != "nt":
+            return
+        has_tables = False
+        for target_type, label in (("cli-manager", "CLI + Manager + Extension"), ("ide", "IDE")):
+            scope_usage = usage.get(target_type, {})
+            if scope_usage:
+                has_tables = True
+                _render_usage(console, scope_usage, label)
+        errors = usage.get("_errors", [])
+        if quota_loader.loading:
+            spinner = Spinner("dots", text=quota_loader.message, style="cyan")
+            if has_tables:
+                console.print(spinner)
+            else:
+                _render_usage_panel(console, spinner)
+        elif errors:
+            if has_tables:
+                for error in errors:
+                    console.print(error, style="yellow", markup=False)
+            else:
+                _render_usage_panel(console, Text("\n".join(errors), style="yellow"))
+
+    def poll_quotas() -> bool:
+        if quota_loader.has_pending():
+            render_dashboard()
+            return quota_loader.loading
+        if quota_loader.loading:
+            console.invalidate_cache()
+            return True
+        return False
 
     choices = [
         questionary.Choice("Patch app(s)", "patch"),
@@ -5189,31 +5341,31 @@ def _interactive(
     }
     if os.name == "nt":
         choices.append(questionary.Choice("Refresh quotas", "refresh-quotas"))
-        operations["refresh-quotas"] = ("Refreshing account quotas…", refresh_quotas)
     choices.extend([
         questionary.Choice("Refresh status", "refresh"),
         questionary.Choice("Quit", "quit"),
     ])
 
     while True:
-        console.clear()
-        _render(console, paths, status)
-        for target_type, label in (("cli-manager", "CLI + Manager + Extension"), ("ide", "IDE")):
-            _render_usage(console, usage.get(target_type, {}), label)
-        for error in usage.get("_errors", []):
-            console.print(error, style="yellow", markup=False)
-
+        render_dashboard()
+        watch = poll_quotas if (quota_loader.loading or quota_loader.has_pending()) else None
         action = _tui_ask(
             console,
             questionary.select("What do you want to do?", style=qs, qmark="»", choices=choices),
             operations=operations,
+            on_poll=watch,
         )
         if action in (None, "quit"):
             return 0
-        if action in ("refresh", "refresh-quotas"):
+        if action == "refresh":
+            continue
+        if action == "refresh-quotas":
+            quota_loader.start("Refreshing account quotas…")
             continue
         if action == "accounts":
-            _accounts_menu(console, qs, usage, overrides=overrides)
+            quota_loader.apply_to(usage)
+            if _accounts_menu(console, qs, usage, overrides=overrides):
+                quota_loader.discard_stale()
             continue
 
         console.clear()
