@@ -2529,28 +2529,64 @@ def _match_saved_account(
     return None
 
 
+_UNSET: Any = object()
+
+
 def current_account(
-    target_type: str, profiles: dict[str, dict[str, Any] | None] | None = None
+    target_type: str,
+    profiles: dict[str, dict[str, Any] | None] | None = None,
+    *,
+    live: Any = _UNSET,
 ) -> str | None:
     """Match the live login to a saved profile."""
     if target_type not in ("cli-app", "ide"):
         return None
-    live = _usage_live_bundle(target_type)
-    if live is None:
+    live_bundle = _usage_live_bundle(target_type) if live is _UNSET else live
+    if live_bundle is None:
         return None
-    if not (_usage_token(_refresh_token(target_type, live)) or _account_email(target_type, live)):
+    if not (_usage_token(_refresh_token(target_type, live_bundle)) or _account_email(target_type, live_bundle)):
         return None
     loaded = profile_bundles(target_type) if profiles is None else profiles
-    return _match_saved_account(target_type, live, loaded)
+    return _match_saved_account(target_type, live_bundle, loaded)
 
 
-def _accounts_busy(target_type: str) -> list[str]:
+def _is_binary_running(path: str) -> bool:
+    """Return True if the executable at path appears to be running."""
+    if os.name == "nt":
+        return is_locked(path)
+    if sys.platform.startswith("linux"):
+        target = os.path.realpath(path)
+        try:
+            entries = os.listdir("/proc")
+        except OSError:
+            entries = None
+        if entries is not None:
+            for entry in entries:
+                if not entry.isdigit():
+                    continue
+                try:
+                    if os.path.realpath(os.readlink(f"/proc/{entry}/exe")) == target:
+                        return True
+                except OSError:
+                    continue
+            return False
+        try:
+            with open(path, "r+b"):
+                return False
+        except OSError as exc:
+            return exc.errno == errno.ETXTBSY
+    return is_locked(path)
+
+
+def _accounts_busy(
+    target_type: str, overrides: dict[str, str | None] | None = None
+) -> list[str]:
     """Return apps that may cache or lock the active login."""
     busy: list[str] = []
     if target_type == "cli-app":
         for target, label in (("app", "App"), ("cli", "CLI")):
-            path = resolve(target, None)
-            if path and is_locked(path):
+            path = resolve(target, (overrides or {}).get(target))
+            if path and _is_binary_running(path):
                 busy.append(label)
     elif target_type == "ide":
         db = _ide_state_db()
@@ -3732,14 +3768,454 @@ def _warn_usage(usage_line: str) -> int:
     return 1
 
 
-def run_accounts(argv: list[str], overrides: dict[str, str | None] | None = None) -> int:
+# =============================================================================
+# Google Sign-In
+# =============================================================================
+
+# language_server's classic personal sign-in (auth_client.BrowserTokenAcquirer):
+# the public installed-app client above, its scope set, PKCE and a loopback
+# redirect. Antigravity 2.40+ signs in through its unified-session flow instead,
+# whose plan lookup refuses the accounts the location gate blocks, so a stored
+# classic credential is the only login the patched validator gets to judge.
+_LOGIN_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
+_LOGIN_CALLBACK_PATH = "/auth/callback"
+# aicode is mandatory: SignOutMissingAICodeScope signs a stored token out without it.
+_LOGIN_SCOPES = (
+    "openid",
+    "https://www.googleapis.com/auth/cloud-platform",
+    "https://www.googleapis.com/auth/userinfo.email",
+    "https://www.googleapis.com/auth/userinfo.profile",
+    "https://www.googleapis.com/auth/cclog",
+    "https://www.googleapis.com/auth/experimentsandconfigs",
+    _USAGE_AICODE_SCOPE,
+)
+_LOGIN_TIMEOUT = 300
+# fileTokenStorage: used in SSH sessions, with AGY_CLI_FORCE_FILE_TOKEN_STORAGE or
+# after a keyring failure; the unified slot lives in suffixed siblings.
+_LOGIN_TOKEN_FILE = "jetski-standalone-oauth-token"
+
+
+def _login_storage() -> str:
+    """Return the classic credential store this machine can be signed into."""
+    if os.name == "nt":
+        return "credman"
+    return "file" if sys.platform.startswith("linux") else ""
+
+
+def _login_paths() -> dict[str, str]:
+    base = os.path.join(os.path.expanduser("~"), ".gemini", _LOGIN_TOKEN_FILE)
+    return {"token": base, "unified": base + "-unified", "flag": base + "-unified-session"}
+
+
+def _login_auth_url(redirect_uri: str, state: str, challenge: str) -> str:
+    return _LOGIN_AUTH_URL + "?" + urllib.parse.urlencode({
+        "client_id": _USAGE_OAUTH_ID,
+        "redirect_uri": redirect_uri,
+        "response_type": "code",
+        "scope": " ".join(_LOGIN_SCOPES),
+        "access_type": "offline",
+        "prompt": "consent",
+        "state": state,
+        "code_challenge": challenge,
+        "code_challenge_method": "S256",
+    })
+
+
+def _login_pkce() -> tuple[str, str]:
+    import secrets
+
+    verifier = secrets.token_urlsafe(64)
+    digest = hashlib.sha256(verifier.encode("ascii")).digest()
+    return verifier, base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+
+
+class _LoginCallback:
+    """One-shot loopback listener for the OAuth redirect (RFC 8252 7.3)."""
+
+    def __init__(self, port: int, state: str) -> None:
+        import http.server
+        import secrets
+        import threading
+
+        self._done = threading.Event()
+        self._lock = threading.Lock()
+        self._result: tuple[str | None, str | None] = (None, None)
+
+        def finish(code: str | None, error: str | None) -> None:
+            with self._lock:
+                if not self._done.is_set():
+                    self._result = (code, error)
+                    self._done.set()
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            timeout = 10
+
+            def do_GET(self) -> None:
+                url = urllib.parse.urlsplit(self.path)
+                query = urllib.parse.parse_qs(url.query)
+                if url.path != _LOGIN_CALLBACK_PATH:
+                    status, text = 404, "Not found."
+                elif not secrets.compare_digest(
+                    (query.get("state") or [""])[0].encode("utf-8"),
+                    state.encode("ascii"),
+                ):
+                    status, text = 400, "Sign-in cancelled: unknown state."
+                else:
+                    error = (query.get("error") or [None])[0]
+                    code = None if error else (query.get("code") or [None])[0]
+                    if code is None and error is None:
+                        status, text = 400, "Sign-in callback is missing code."
+                    else:
+                        finish(code, error)
+                        status, text = (
+                            200,
+                            "Signed in. You can close this tab."
+                            if code
+                            else "Sign-in was not completed. You can close this tab.",
+                        )
+                body = f"<html><body><p>{text}</p></body></html>".encode("utf-8")
+                try:
+                    self.send_response(status)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Pragma", "no-cache")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(body)
+                except OSError:
+                    pass
+
+            def log_message(self, format: str, *args: Any) -> None:
+                del format, args  # the request line carries the code: never log it
+
+        class Server(http.server.ThreadingHTTPServer):
+            # On Windows SO_REUSEADDR lets another process bind the same port;
+            # on POSIX it only permits reusing a TIME_WAIT socket after retries.
+            allow_reuse_address = os.name != "nt"
+            daemon_threads = True
+
+            def handle_error(self, request: Any, client_address: Any) -> None:
+                del request, client_address  # never print tracebacks or request data to stderr
+
+        self._server = Server(("127.0.0.1", port), Handler)
+        self.redirect_uri = f"http://127.0.0.1:{self._server.server_port}{_LOGIN_CALLBACK_PATH}"
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def wait(self, timeout: float, cancel: Any = None) -> tuple[str | None, str | None]:
+        if cancel is None or timeout <= 0:
+            if not (cancel is not None and cancel.is_set()):
+                self._done.wait(max(0.0, timeout))
+        else:
+            deadline = time.monotonic() + timeout
+            while not self._done.is_set() and not cancel.is_set():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._done.wait(min(0.1, remaining))
+        with self._lock:
+            return self._result
+
+    def close(self) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+
+
+def _login_paste(text: str, state: str) -> tuple[str | None, str | None]:
+    """Read (code, error) from a pasted callback URL, query string or bare code."""
+    import secrets
+
+    text = text.strip().strip("\"'")
+    if not text:
+        return None, None
+    query_str: str | None = None
+    if "?" in text:
+        url = text if "://" in text else "http://loopback/" + text.lstrip("/")
+        query_str = urllib.parse.urlsplit(url).query
+    elif "=" in text and any(key in text for key in ("code=", "state=", "error=")):
+        query_str = text.lstrip("?&")
+    if query_str is not None:
+        query = urllib.parse.parse_qs(query_str)
+        if not secrets.compare_digest(
+            (query.get("state") or [""])[0].encode("utf-8"),
+            state.encode("ascii"),
+        ):
+            return None, "state_mismatch"
+        error = (query.get("error") or [None])[0]
+        code = None if error else (query.get("code") or [None])[0]
+        return code, error
+    if "://" in text or text.startswith("/") or any(ch.isspace() for ch in text):
+        return None, None
+    return text, None
+
+
+def _login_exchange(code: str, redirect_uri: str, verifier: str) -> dict[str, Any]:
+    payload = urllib.parse.urlencode({
+        "client_id": _USAGE_OAUTH_ID,
+        "client_secret": _USAGE_OAUTH_SECRET,
+        "grant_type": "authorization_code",
+        "code": code,
+        "redirect_uri": redirect_uri,
+        "code_verifier": verifier,
+    }).encode("ascii")
+    try:
+        return _usage_post(_USAGE_OAUTH_URL, payload)
+    except _UsageHTTPError as exc:
+        raise UsageError(f"Google rejected the sign-in (HTTP {exc.status}); run login again") from None
+    except UsageError:
+        raise UsageError("could not reach Google's OAuth service (network or response error)") from None
+
+
+def _login_credential(grant: dict[str, Any]) -> tuple[bytes, str | None]:
+    """Build the classic credential JSON of a token grant, plus the account email."""
+    access = _usage_token(grant.get("access_token"))
+    refresh = _usage_token(grant.get("refresh_token"))
+    if not access or not refresh:
+        raise UsageError("Google returned no refresh token; run login again and allow offline access")
+    raw_scope = grant.get("scope")
+    if isinstance(raw_scope, str) and _USAGE_AICODE_SCOPE not in raw_scope.split():
+        raise UsageError(
+            "Google did not grant the required aicode permission; "
+            "run login again and allow all requested permissions"
+        )
+    raw_expires = grant.get("expires_in")
+    expires_in = 3599
+    if not isinstance(raw_expires, bool) and raw_expires is not None:
+        try:
+            parsed = int(raw_expires)
+            if 0 < parsed <= 86400 * 30:
+                expires_in = parsed
+        except (TypeError, ValueError, OverflowError):
+            pass
+    expiry = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=expires_in)
+    credential = {
+        "token": {
+            "access_token": access,
+            "token_type": _usage_token(grant.get("token_type")) or "Bearer",
+            "refresh_token": refresh,
+            "expiry": expiry.isoformat(),
+            "expires_in": expires_in,
+        },
+        "auth_method": "consumer",
+    }
+    email = _jwt_email(grant.get("id_token"))
+    if email:
+        credential["id_token_email"] = email
+    return json.dumps(credential).encode("utf-8"), email
+
+
+def _login_mask(email: str | None) -> str:
+    local, _, domain = (email or "").partition("@")
+    return f"{local[:2]}***@{domain}" if local and domain else "an unknown account"
+
+
+def _unique_backup_path(path: str, stamp: str) -> str:
+    candidate = f"{path}{BAK}-{stamp}"
+    index = 1
+    while os.path.lexists(candidate):
+        candidate = f"{path}{BAK}-{stamp}-{index}"
+        index += 1
+    return candidate
+
+
+def _login_store_file(blob: bytes) -> str:
+    """Replace the file-based classic token; whatever was there stays as .agybak copies."""
+    paths = _login_paths()
+    folder = os.path.dirname(paths["token"])
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f".{_LOGIN_TOKEN_FILE}-", suffix=".tmp", dir=folder)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(blob)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if os.name != "nt":
+            os.chmod(tmp, 0o600)
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        for path in paths.values():
+            if os.path.lexists(path):
+                os.replace(path, _unique_backup_path(path, stamp))
+        os.replace(tmp, paths["token"])
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    _set_unified_session_flag(False)
+    return paths["token"]
+
+
+def acct_login(
+    target_type: str,
+    *,
+    open_browser: bool = True,
+    port: int = 0,
+    timeout: int = _LOGIN_TIMEOUT,
+    prompt: bool = True,
+    overrides: dict[str, str | None] | None = None,
+    cancel: Any = None,
+) -> int:
+    """Sign in with Google outside the app and store the classic credential."""
+    storage = _login_storage()
+    if target_type != "cli-app" or not storage:
+        warn("login supports the CLI + App + Extension scope on Windows and Linux only")
+        return 2
+    if not (0 <= port <= 65535):
+        warn("port must be between 0 and 65535")
+        return 2
+    if timeout <= 0:
+        warn("timeout must be a positive number of seconds")
+        return 2
+    busy = _accounts_busy(target_type, overrides)
+    if busy:
+        warn(f"close {', '.join(busy)} first - the token is cached in memory while running")
+        return 1
+    if storage == "credman":
+        live = _usage_live_bundle(target_type)
+        if live is not None:
+            current = current_account(target_type, live=live)
+            if current:
+                info(f"the active account '{current}' will be replaced (it is kept as a profile)")
+            elif prompt:
+                info(
+                    "the current login is not saved as a profile and will be replaced - "
+                    "press Ctrl+C and run `accounts cli-app save <name>` first to keep it"
+                )
+            else:
+                info(
+                    "the current login is not saved as a profile and will be replaced - "
+                    "press Ctrl+C to cancel and save it first if you want to keep it"
+                )
+
+    import secrets
+    import webbrowser
+
+    state = secrets.token_urlsafe(32)
+    verifier, challenge = _login_pkce()
+    try:
+        callback = _LoginCallback(port, state)
+    except (OSError, OverflowError, ValueError) as exc:
+        detail = getattr(exc, "strerror", None) or exc
+        warn(f"could not listen on 127.0.0.1:{port or 'a free port'} ({detail})")
+        return 1
+    url = _login_auth_url(callback.redirect_uri, state, challenge)
+    info("opening the browser for Google sign-in; if it does not open, visit:" if open_browser
+         else "open this URL in a browser to sign in with Google:")
+    print(url)
+    if open_browser and not webbrowser.open(url):
+        info("no browser could be opened - open the URL above yourself")
+    interactive = prompt and sys.stdin.isatty()
+    # Headless: the browser may not reach this machine, so offer paste right away.
+    headless = not open_browser and interactive
+    if not headless:
+        info(f"waiting up to {timeout}s for the sign-in callback on {callback.redirect_uri}...")
+    callback.start()
+    cancelled = False
+    invalid_paste = False
+    try:
+        code, error = callback.wait(0 if headless else timeout, cancel=cancel)
+        if cancel is not None and cancel.is_set() and code is None and error is None:
+            cancelled = True
+        elif code is None and error is None and interactive:
+            if headless:
+                info(
+                    f"after signing in, the browser redirects to {callback.redirect_uri}?... "
+                    "(a 'cannot connect' error page in the browser is normal on a remote machine)"
+                )
+                info(
+                    "paste the FULL redirected URL from your browser's address bar "
+                    "(or just the code), then press Enter"
+                )
+                info(
+                    "if the callback already reached this machine directly or via SSH forwarding, "
+                    "just press Enter; press Ctrl+C (or Enter with no callback) to cancel:"
+                )
+            else:
+                info(f"sign-in callback address: {callback.redirect_uri}")
+                info(
+                    "paste the FULL redirected URL from your browser's address bar "
+                    "(or just the code), or press Enter to cancel:"
+                )
+            try:
+                raw_paste: str | None = input("> ")
+            except EOFError:
+                raw_paste = None
+            if raw_paste is None:
+                code, error = callback.wait(0)
+            elif raw_paste.strip():
+                pasted = _login_paste(raw_paste, state)
+                if any(pasted):
+                    code, error = pasted
+                else:
+                    invalid_paste = True
+            else:
+                code, error = callback.wait(0)
+                if code is None and error is None:
+                    cancelled = True
+    except KeyboardInterrupt:
+        warn("login cancelled")
+        return 1
+    finally:
+        callback.close()
+    if cancelled:
+        warn("login cancelled")
+        return 1
+    if invalid_paste:
+        warn("could not read a sign-in callback URL or code from pasted input")
+        return 1
+    if error:
+        detail = error if re.fullmatch(r"[a-z_]{1,40}", error) else "error"
+        warn(f"Google sign-in was not completed ({detail})")
+        return 1
+    if not code:
+        warn("no sign-in callback arrived in time")
+        return 1
+    busy = _accounts_busy(target_type, overrides)
+    if busy:
+        warn(f"close {', '.join(busy)} first - the token is cached in memory while running")
+        return 1
+    try:
+        blob, email = _login_credential(_login_exchange(code, callback.redirect_uri, verifier))
+        if storage == "credman":
+            _sync_current_profile(target_type, current_account(target_type), "before login")
+            _apply(target_type, {"cred": base64.b64encode(blob).decode()})
+            where = "Windows Credential Manager (shared by CLI + App + Extension)"
+        else:
+            where = _login_store_file(blob)
+    except (UsageError, OSError) as exc:
+        warn(str(exc))
+        return 1
+    ok(f"signed in as {_login_mask(email)} - saved to {where}")
+    if storage == "credman":
+        info("keep this login with `accounts cli-app save <name>`")
+    else:
+        info("the server reads this file in SSH sessions or with AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1")
+    info("(re)start Antigravity to use it")
+    return 0
+
+
+def run_accounts(
+    argv: list[str],
+    overrides: dict[str, str | None] | None = None,
+    login: dict[str, Any] | None = None,
+) -> int:
     if sys.platform == "darwin" and argv and argv[0] == "app":
         return run_desktop_accounts(argv[1:], overrides)
-    if os.name != "nt":
-        warn("account management is Windows-only")
+    # 'login' also serves the file-based slot of a Linux SSH remote; the rest is Windows-only.
+    if os.name != "nt" and not (
+        len(argv) > 1 and argv[0].lower() == "cli-app" and argv[1].lower() in ("login", "signin")
+    ):
+        if sys.platform == "darwin":
+            warn("account management is Windows-only (use 'accounts app ...' for macOS desktop profiles)")
+        else:
+            warn("account management is Windows-only (except 'accounts cli-app login')")
         return 2
     usage_summary = (
-        "accounts <cli-app|ide> <list|save|use|rename|current|logout|rm|usage> [name1] [name2]"
+        "accounts <cli-app|ide> <list|save|use|rename|current|logout|rm|usage|login> [name1] [name2]"
     )
     if not argv:
         return _warn_usage(usage_summary)
@@ -3752,6 +4228,12 @@ def run_accounts(argv: list[str], overrides: dict[str, str | None] | None = None
     sub = (argv[1] if len(argv) > 1 else "list").lower()
     arg = argv[2] if len(argv) > 2 else None
     try:
+        if sub in ("login", "signin"):
+            if len(argv) > 2:
+                return _warn_usage(
+                    "accounts cli-app login [--no-browser] [--port <port>] [--timeout <seconds>]"
+                )
+            return acct_login(target_type, overrides=overrides, **(login or {}))
         if sub == "usage":
             if len(argv) > 3:
                 return _warn_usage(f"accounts {target_type} usage [name]")
@@ -3776,7 +4258,7 @@ def run_accounts(argv: list[str], overrides: dict[str, str | None] | None = None
     except Exception as exc:
         warn("could not check account usage" if sub == "usage" else f"accounts error: {exc}")
         return 1
-    warn(f"unknown accounts subcommand '{sub}' (list | current | save | use | rename | logout | rm | usage)")
+    warn(f"unknown accounts subcommand '{sub}' (list | current | save | use | rename | logout | rm | usage | login)")
     return 2
 
 # =============================================================================
@@ -4902,21 +5384,26 @@ def _accounts_submenu(
         _reconcile_usage_cache(usage_cache, quota_profiles, current)
         _render_usage(console, usage_cache, label, current)
 
+        choices = [
+            questionary.Choice("Check usage / quota", "usage"),
+            questionary.Choice("Save current login as…", "save"),
+            questionary.Choice("Switch to…", "use"),
+            questionary.Choice("Rename…", "rename"),
+        ]
+        if target_type == "cli-app":
+            choices.append(questionary.Choice("Sign in with Google", "login"))
+        choices.extend([
+            questionary.Choice("Sign out locally", "logout"),
+            questionary.Choice("Remove…", "rm"),
+            questionary.Choice("Back", "back"),
+        ])
         action = _tui_ask(
             console,
             questionary.select(
                 "Accounts:",
                 style=qs,
                 qmark="»",
-                choices=[
-                    questionary.Choice("Check usage / quota", "usage"),
-                    questionary.Choice("Save current login as…", "save"),
-                    questionary.Choice("Switch to…", "use"),
-                    questionary.Choice("Rename…", "rename"),
-                    questionary.Choice("Sign out locally", "logout"),
-                    questionary.Choice("Remove…", "rm"),
-                    questionary.Choice("Back", "back"),
-                ],
+                choices=choices,
             ),
         )
         if action in (None, "back"):
@@ -4960,6 +5447,21 @@ def _accounts_submenu(
                         console, "Renaming account…", acct_rename, target_type, old_name, new_name.strip()
                     )
                     changed = True
+        elif action == "login":
+            import threading
+
+            cancel = threading.Event()
+            # No paste prompt here: the menu owns the terminal, and Ctrl+C cancels the wait.
+            if (
+                _tui_run_op(
+                    console,
+                    "Waiting for Google sign-in (Ctrl+C to cancel)…",
+                    lambda: acct_login(target_type, prompt=False, cancel=cancel),
+                    on_cancel=cancel.set,
+                )
+                == 0
+            ):
+                changed = True
         elif action == "rm":
             selected = _select_account_name(console, qs, "Remove:", names, "Nothing to remove.")
             if selected:
@@ -5123,11 +5625,13 @@ class _TuiAskSession:
         question: Any,
         operations: dict[str, tuple[str, Callable[[], Any]]],
         on_poll: Callable[[], bool] | None = None,
+        on_cancel: Callable[[], None] | None = None,
     ) -> None:
         self.console = console
         self.question = question
         self.operations = operations
         self.on_poll = on_poll
+        self.on_cancel = on_cancel
         self.app = question.application
         if console.output is not None:
             self.app.output = self.app.renderer.output = console.output
@@ -5233,6 +5737,9 @@ class _TuiAskSession:
     ) -> None:
         is_interrupt = exception is KeyboardInterrupt or isinstance(exception, KeyboardInterrupt)
         if self.loading and is_interrupt:
+            if self.on_cancel is not None:
+                self.on_cancel()
+                return
             # Finish writes and their verification/rollback before closing UI.
             self.loading["cancelled"] = True
             return
@@ -5328,8 +5835,11 @@ def _tui_ask(
     question: Any,
     operations: dict[str, tuple[str, Callable[[], Any]]] | None = None,
     on_poll: Callable[[], bool] | None = None,
+    on_cancel: Callable[[], None] | None = None,
 ) -> Any:
-    return _TuiAskSession(console, question, operations or {}, on_poll=on_poll).run()
+    return _TuiAskSession(
+        console, question, operations or {}, on_poll=on_poll, on_cancel=on_cancel
+    ).run()
 
 
 @contextlib.contextmanager
@@ -5365,8 +5875,12 @@ def _tui_output(console: _TuiDisplay) -> Iterator[None]:
         buffer.flush()
 
 
-def _tui_run(
-    console: _TuiDisplay, message: str, callback: Callable[..., Any], *args: Any, **kwargs: Any
+def _tui_run_op(
+    console: _TuiDisplay,
+    message: str,
+    operation_fn: Callable[[], Any],
+    *,
+    on_cancel: Callable[[], None] | None = None,
 ) -> Any:
     """Run any operation inside the same UI, retaining live output and resize."""
     import questionary
@@ -5375,15 +5889,22 @@ def _tui_run(
 
     def operation() -> None:
         with _tui_output(console):
-            results.append(callback(*args, **kwargs))
+            results.append(operation_fn())
 
     question = questionary.press_any_key_to_continue(message)
     question.application.pre_run_callables.append(
         lambda: question.application.exit(result="operation")
     )
-    if _tui_ask(console, question, {"operation": (message, operation)}) is None:
+    if _tui_ask(console, question, {"operation": (message, operation)}, on_cancel=on_cancel) is None:
         raise KeyboardInterrupt
     return results[0]
+
+
+def _tui_run(
+    console: _TuiDisplay, message: str, callback: Callable[..., Any], *args: Any, **kwargs: Any
+) -> Any:
+    """Run any operation inside the same UI, retaining live output and resize."""
+    return _tui_run_op(console, message, lambda: callback(*args, **kwargs))
 
 
 @contextlib.contextmanager
@@ -5612,7 +6133,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         help=(
             "menu (default) | status | patch | restore | "
             "accounts app <list|create|open|repair> [name] (macOS) | "
-            "accounts <cli-app|ide> <list|save|use|rename|current|logout|rm|usage> [name1] [name2]"
+            "accounts <cli-app|ide> <list|save|use|rename|current|logout|rm|usage|login> "
+            "[name1] [name2] [--no-browser] [--port <port>] [--timeout <seconds>]"
         ),
     )
     parser.add_argument(
@@ -5632,6 +6154,26 @@ def main(argv: Sequence[str] | None = None) -> int:
             "after ad-hoc signing (macOS patch/menu only)"
         ),
     )
+    parser.add_argument(
+        "--no-browser",
+        action="store_true",
+        help="accounts cli-app login: print the sign-in URL instead of opening a browser",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=None,
+        help="accounts cli-app login: loopback port for the sign-in callback (default: any free port)",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=int,
+        default=None,
+        help=(
+            "accounts cli-app login: seconds to wait for the sign-in callback "
+            f"(default: {_LOGIN_TIMEOUT})"
+        ),
+    )
     args = parser.parse_args(argv)
 
     if args.macos_disable_library_validation and (
@@ -5639,9 +6181,31 @@ def main(argv: Sequence[str] | None = None) -> int:
     ):
         parser.error("--macos-disable-library-validation is only available for patch/menu on macOS")
 
+    has_login_opts = args.no_browser or args.port is not None or args.timeout is not None
+    is_login_cmd = (
+        args.action == "accounts"
+        and len(args.targets) >= 2
+        and args.targets[0].lower() == "cli-app"
+        and args.targets[1].lower() in ("login", "signin")
+    )
+    if has_login_opts and not is_login_cmd:
+        parser.error("--no-browser, --port, and --timeout are only available for 'accounts cli-app login'")
+    if args.port is not None and not (0 <= args.port <= 65535):
+        parser.error("--port must be between 0 and 65535")
+    if args.timeout is not None and args.timeout <= 0:
+        parser.error("--timeout must be a positive number of seconds")
+
     overrides = {target: getattr(args, f"path_{target}") for target in TARGETS}
     if args.action == "accounts":
-        return run_accounts(args.targets, overrides)
+        return run_accounts(
+            args.targets,
+            overrides,
+            login={
+                "open_browser": not args.no_browser,
+                "port": 0 if args.port is None else args.port,
+                "timeout": _LOGIN_TIMEOUT if args.timeout is None else args.timeout,
+            },
+        )
 
     invalid_targets = [target for target in args.targets if target not in TARGETS]
     if invalid_targets:

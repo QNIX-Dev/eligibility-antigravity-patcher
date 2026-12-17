@@ -128,7 +128,7 @@ The patcher neutralizes local eligibility checks and directs each client into it
 > [!NOTE]
 > **Platform Support:** The `cli`, `app`, `ide`, and `extension` patches support Windows, Linux, and macOS. The `cli` patch carries separate x64 and arm64 machine-code signatures and automatically selects the one matching the executable architecture. The `app` patch follows the same model: its x64 signature targets Windows x64, Linux x64, and Intel macOS, while its dedicated arm64 signature targets Windows ARM64, Linux arm64, and Apple Silicon macOS. The App signatures are verified against 2.40.0 builds for Windows, Linux, and macOS on both architectures; selection follows the backend's architecture rather than the operating system's. The `ide` patch modifies JavaScript and therefore uses one architecture-independent signature across all platforms. The `extension` patch reuses the verified App x64 and ARM64 gates, confirmed against the agy 1.5.30 backend (Windows x64 and macOS ARM64). Extension startup and native macOS signing still require verification.
 >
-> On Linux, autodetection scans standard installation prefixes (such as `/opt`, `/usr/share`, `/usr/lib`, `~/.local/share`, `~/.local/bin`, and the launcher directories of `antigravity` and `antigravity-ide` in `PATH`). On macOS, it scans `.app` bundles under `/Applications` and `~/Applications` (the binaries live inside `Contents/Resources/`); after patching, signatures are refreshed from the inside out and the shared bundle is signed only after all selected targets. For `extension`, autodetection scans `~/.gemini/bin/`, ignoring `PATH`. For non-standard locations, specify the executable paths manually via command line options (e.g., `--path-cli` or `--path-extension`). Ensure the applications are closed before patching to prevent file locking issues. Account management and quota tracking (`accounts`) support Windows login snapshots; macOS supports isolated desktop profiles.
+> On Linux, autodetection scans standard installation prefixes (such as `/opt`, `/usr/share`, `/usr/lib`, `~/.local/share`, `~/.local/bin`, and the launcher directories of `antigravity` and `antigravity-ide` in `PATH`). On macOS, it scans `.app` bundles under `/Applications` and `~/Applications` (the binaries live inside `Contents/Resources/`); after patching, signatures are refreshed from the inside out and the shared bundle is signed only after all selected targets. For `extension`, autodetection scans `~/.gemini/bin/`, ignoring `PATH`. For non-standard locations, specify the executable paths manually via command line options (e.g., `--path-cli` or `--path-extension`). Ensure the applications are closed before patching to prevent file locking issues. Account management and quota tracking (`accounts`) support Windows login snapshots; macOS supports isolated desktop profiles. `accounts cli-app login` also works on Linux, where it writes the file-based token.
 
 > CLI autodetection prioritizes `agy` from `PATH`, even when another installation was modified more recently. Other paths serve as fallbacks; an explicit `--path-cli` takes precedence over autodetection.
 
@@ -140,7 +140,7 @@ The patcher neutralizes local eligibility checks and directs each client into it
 
 ## <a id="accounts"></a>👥 Account Profiles & Quota Monitoring
 
-Enables seamless multi-account workflows without browser-based re-authentication: on Windows via fast offline session switching and quota monitoring; on macOS via isolated desktop application profiles.
+Enables seamless multi-account workflows without browser-based re-authentication: on Windows via fast offline session switching and quota monitoring; on macOS via isolated desktop application profiles. A Google sign-in performed by the patcher itself (`login`, Windows and Linux) serves the accounts that the in-app sign-in of 2.40+ refuses.
 
 ### macOS: Independent Desktop Profiles
 
@@ -177,13 +177,14 @@ The interactive TUI runs via `python manager.py` (or `python manager.py menu`) i
 1. **Startup Quota Summary (Windows):** Automatically queries quotas for all saved profiles and active logins, displaying summary tables directly on the dashboard.
 2. **Refresh Quotas (Windows):** The **Refresh quotas** option in the main menu updates quota data across both scopes on demand. On macOS and Linux, this option is hidden and the dashboard explains that quota monitoring is available on Windows only.
 3. **Account Management (Manage accounts):**
-   - **Windows:** choose scope (**CLI + App + Extension** or **IDE**) to view quota tables and perform actions (**Check usage / quota**, **Save current login as…**, **Switch to…**, **Rename…**, **Sign out locally**, **Remove…**).
+   - **Windows:** choose scope (**CLI + App + Extension** or **IDE**) to view quota tables and perform actions (**Check usage / quota**, **Save current login as…**, **Switch to…**, **Rename…**, **Sign in with Google** for **CLI + App + Extension**, **Sign out locally**, **Remove…**).
    - **macOS:** list, create, launch, and repair (`repair`) isolated desktop profiles.
 
 ### Usage via the Command Line (CLI)
 
 - **macOS (desktop profiles):** `python manager.py accounts app <create|open|list|repair> [name]`
 - **Windows (sessions & quotas):** `python manager.py accounts <cli-app|ide> <action> [options]`
+- **Windows and Linux (sign-in):** `python manager.py accounts cli-app login [--no-browser] [--port <port>] [--timeout <seconds>]`
 
 > [!NOTE]
 > The `cli-app` scope encompasses CLI, App, and Extension, which share the same login credential.
@@ -198,6 +199,28 @@ The interactive TUI runs via `python manager.py` (or `python manager.py menu`) i
 | `rename <old> <new>` | `python manager.py accounts cli-app rename work personal` | Rename a saved profile. |
 | `rm <name>` | `python manager.py accounts cli-app rm work` | Remove a saved profile. |
 | `current` (or `who`) | `python manager.py accounts cli-app current` | Print the name of the current active profile. |
+| `login` | `python manager.py accounts cli-app login` | Sign in with Google outside the app and store the classic credential (Windows and Linux). See [Sign in with Google](#login). |
+
+### <a id="login"></a>Sign In With Google From the Patcher
+
+Antigravity 2.40+ signs in through its *unified session* flow, whose plan lookup refuses the accounts that the location check also blocks (`license_required`, “Your current account is not eligible…”). The patch only covers the classic validation, which never sees that login. `login` performs the classic personal Google sign-in of `language_server` (its public installed-app client, PKCE, a loopback callback) and stores the credential where the patched client reads it:
+
+| Platform | Classic credential written by `login` |
+| :--- | :--- |
+| Windows | Credential Manager entry `gemini:antigravity` (shared by CLI + App + Extension); the unified-session slot and marker are cleared |
+| Linux | `~/.gemini/jetski-standalone-oauth-token` (mode 0600) — the file the server uses in SSH sessions or with `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` |
+
+```bash
+python manager.py accounts cli-app login                 # opens the browser
+python manager.py accounts cli-app login --no-browser    # prints the URL for another machine's browser
+python manager.py accounts cli-app login --port 41769 --timeout 600
+```
+
+> [!NOTE]
+> - Close Antigravity first (the token is cached in memory while it runs) and `(re)start` it afterwards. Each target (`cli`, `app`, `extension`) still needs its own patch.
+> - **Headless machines (an SSH remote):** run with `--no-browser`, open the printed URL in any browser, sign in, then paste the address the browser was redirected to (`http://127.0.0.1:<port>/auth/callback?...`) or just the code into the prompt. The machine must be able to reach `accounts.google.com` and `oauth2.googleapis.com`.
+> - The existing login is replaced: a saved profile is kept, an unsaved one is not. On Linux the previous token file and the unified-session files are kept as `*.agybak-<timestamp>`.
+> - Tokens are never printed, only a masked e-mail. The stored format is the one App 2.41.1 accepts in both slots; the CLI and the extension share the Windows credential but were not tested. Linux desktop installs read the keyring instead of the file, and macOS is not supported.
 
 ---
 
@@ -257,6 +280,7 @@ Profile switching is fully offline and does not call standard logout endpoints (
 4. **Syncing and Lock Prevention:** Before writing a new profile, the active session is automatically synced to preserve any rotated session keys.
 5. **Live Quotas:** The client request and response schema were verified in Windows x64 CLI 1.5.28 and App 2.39.0. The patcher queries Google's `daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary` endpoint with the `aidev_client` User-Agent header using only the standard library, refreshing an expired OAuth token in memory when needed. Saved IDE credits/status snapshots are not used as live quota data. This internal API can change; unsupported responses are reported without inventing quota values.
 6. **macOS Profile Isolation:** Each profile gets a dedicated app copy with private user data and a unique token file (`~/.gemini/agy-profile-<hash>`). Helper executables receive the required entitlements and local ad-hoc signatures.
+7. **Google Sign-In (`login`):** Requests the classic scope set of `language_server` (including `aicode`, without which `SignOutMissingAICodeScope` drops a stored token) with PKCE and a loopback callback, exchanges the code at Google's token endpoint through the same no-redirect, redacting transport as the quota client, and stores `{"token": {access_token, token_type, refresh_token, expiry, expires_in}, "auth_method": "consumer", "id_token_email"}` — no `unified` flag, no `writer_id`. The callback listener validates `state` and never logs the request line.
 </details>
 
 <details>
@@ -277,7 +301,7 @@ The patcher fully automates the signing pipeline and entitlement management requ
 - **Version Compatibility:** The patcher is only guaranteed to work on the **latest** versions of the applications. It relies on binary signatures tied to specific builds, so on older versions it may fail to locate the required instructions and simply do nothing — the status will show as `unknown` and no file is modified (a safe no-op). Update the app to the latest version if this happens.
 - **Updates Overwrite Patches:** Updating any of the applications will overwrite the modified binaries. Re-apply the changes by running `python manager.py patch` again.
 - **File Locks & Running Processes:** Make sure all target applications in the corresponding scope (CLI, App, IDE, or the editor with the extension) are completely closed before patching or switching profiles. Otherwise, the OS will block file writes, or the active process may overwrite the restored database credentials from its in-memory cache.
-- **Token Security:** Credentials and profiles are stored in Windows Credential Manager and the local SQLite database. Quota checks send access tokens only to Google's quota service and refresh tokens only to Google's OAuth service over HTTPS. Tokens and raw service responses are never printed, redirects are refused, and refreshed credentials are not written back to the saved or active login. No credentials are sent to third-party services.
+- **Token Security:** Credentials and profiles are stored in Windows Credential Manager and the local SQLite database. Quota checks send access tokens only to Google's quota service and refresh tokens only to Google's OAuth service over HTTPS. Tokens and raw service responses are never printed, redirects are refused, and refreshed credentials are not written back to the saved or active login. No credentials are sent to third-party services. `login` sends the authorization code only to Google's OAuth service over HTTPS, from a listener bound to `127.0.0.1`.
 - **Terms of Service:** Modifying proprietary client-side binaries might violate the applications' Terms of Service (ToS). This project is intended solely for educational purposes—use it at your own risk.
 
 ---
