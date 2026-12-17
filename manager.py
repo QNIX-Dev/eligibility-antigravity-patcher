@@ -262,15 +262,18 @@ def _binary_backup_matches(path: str, bak: str) -> bool:
 def make_backup(path: str, binary: bool = False) -> str:
     """Create or refresh a verified clean backup alongside the target file."""
     bak = path + BAK
+    bak_name = os.path.basename(bak)
     if os.path.exists(bak):
         if _files_equal(path, bak):
             if not binary or not _has_any_binary_patch(bak):
+                info(f"backup ok -> {bak_name}")
                 return bak
             raise OSError(
                 "backup already contains a binary patch; "
                 "restore a pristine original before applying another target"
             )
         if binary and _binary_backup_matches(path, bak):
+            info(f"backup ok -> {bak_name}")
             return bak
     if binary and _has_any_binary_patch(path):
         raise OSError(
@@ -278,9 +281,9 @@ def make_backup(path: str, binary: bool = False) -> str:
             "restore the original before applying another target"
         )
     if os.path.exists(bak):
-        info(f"backup is stale (app updated) — refreshing {os.path.basename(path)}{BAK}")
+        info(f"backup refreshed -> {bak_name}")
     else:
-        info(f"backup -> {os.path.basename(path)}{BAK}")
+        info(f"backup -> {bak_name}")
     shutil.copy2(path, bak)
     if not _files_equal(path, bak):
         raise OSError("backup verification failed")
@@ -1954,7 +1957,7 @@ def _scan_validator_arm64(
 
 MANAGER_GATE_X64 = GoGate(
     _scan_validator_x64,
-    desc="hasValidAuth=true",
+    desc="hasValidAuth=true (x64)",
     arch="x64",
 )
 MANAGER_GATE_ARM64 = GoGate(
@@ -4015,7 +4018,9 @@ def _mac_prepare_signature_backup(app: str) -> str:
             raise
         if old is not None:
             _mac_remove_entry(old)
-        info(f"macOS signature backup -> {os.path.basename(backup)}")
+            info(f"macOS signature backup refreshed -> {os.path.basename(backup)}")
+        else:
+            info(f"macOS signature backup -> {os.path.basename(backup)}")
         return backup
     finally:
         if temp and os.path.isdir(temp):

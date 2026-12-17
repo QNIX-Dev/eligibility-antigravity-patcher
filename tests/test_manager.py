@@ -602,12 +602,17 @@ class TransactionAndBackupTests(unittest.TestCase):
         for arch in ("x64", "arm64"):
             for order in (("cli", "extension"), ("extension", "cli")):
                 with (self.subTest(arch=arch, order=order), tempfile.TemporaryDirectory() as tmp,
-                      contextlib.redirect_stdout(io.StringIO())):
+                      contextlib.redirect_stdout(io.StringIO()) as out):
                     path = os.path.join(tmp, "agy.exe")
                     original = self._shared_binary(arch)
                     _write(path, original)
                     args = ["--path-cli", path, "--path-extension", path]
                     self.assertEqual(manager.main(["patch", *order, *args]), 0)
+                    output = out.getvalue()
+                    self.assertIn(f"eligibility screen off ({arch})", output)
+                    self.assertIn(f"hasValidAuth=true ({arch})", output)
+                    self.assertIn("backup -> agy.exe.agybak", output)
+                    self.assertIn("backup ok -> agy.exe.agybak", output)
                     for target in order:
                         self.assertEqual(manager.SPEC[target]["status"](path), "patched")
                     with open(path + manager.BAK, "rb") as f:
@@ -619,7 +624,7 @@ class TransactionAndBackupTests(unittest.TestCase):
                         self.assertEqual(f.read(), original)
 
         # Updated unpatched binary refreshes stale backup even with identical size/mtime
-        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()) as out:
             path = os.path.join(tmp, "agy.exe")
             original = self._shared_binary("x64")
             updated = original[:-1] + b"X"
@@ -628,6 +633,7 @@ class TransactionAndBackupTests(unittest.TestCase):
             for fn in (path, path + manager.BAK):
                 os.utime(fn, (1_000_000_000, 1_000_000_000))
             self.assertEqual(manager.run("patch", ["extension"], {"extension": path}), 0)
+            self.assertIn("backup refreshed -> agy.exe.agybak", out.getvalue())
             with open(path + manager.BAK, "rb") as f:
                 self.assertEqual(f.read(), updated)
 
