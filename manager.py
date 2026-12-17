@@ -49,7 +49,7 @@ PATCH_STATUS_NOTE = (
     "Patch status reflects local file signatures only; "
     "app startup, account access and quotas are not checked."
 )
-TARGETS = ("cli", "manager", "ide", "extension")
+TARGETS = ("cli", "app", "ide", "extension")
 
 _IO_CHUNK_SIZE = 1024 * 1024
 _WIN_ERROR_SHARING_VIOLATION = 32
@@ -186,7 +186,7 @@ def _files_equal(first: str, second: str) -> bool:
 def _unique_binary_gates() -> tuple[MultiGate, ...]:
     seen: set[tuple[Any, ...]] = set()
     unique: list[MultiGate] = []
-    for gate in (CLI_GATE, MANAGER_GATE, EXTENSION_GATE):
+    for gate in (CLI_GATE, APP_GATE, EXTENSION_GATE):
         key = gate.gates
         if key not in seen:
             seen.add(key)
@@ -1955,27 +1955,27 @@ def _scan_validator_arm64(
     return _scan_validator_arm64_code(bytes(data[func_start:func_end]), func_start)
 
 
-MANAGER_GATE_X64 = GoGate(
+APP_GATE_X64 = GoGate(
     _scan_validator_x64,
     desc="hasValidAuth=true (x64)",
     arch="x64",
 )
-MANAGER_GATE_ARM64 = GoGate(
+APP_GATE_ARM64 = GoGate(
     _scan_validator_arm64,
     desc="hasValidAuth=true (arm64)",
     arch="arm64",
 )
-MANAGER_GATE = MultiGate(MANAGER_GATE_X64, MANAGER_GATE_ARM64)
+APP_GATE = MultiGate(APP_GATE_X64, APP_GATE_ARM64)
 
-# Extension shares authclient.(*PersonalAuthValidator).Validate with Manager.
-EXTENSION_GATE = MultiGate(MANAGER_GATE_X64, MANAGER_GATE_ARM64)
+# Extension shares authclient.(*PersonalAuthValidator).Validate with App.
+EXTENSION_GATE = MultiGate(APP_GATE_X64, APP_GATE_ARM64)
 
 
 def extension_default_paths() -> list[str]:
     return _dedup_newest([os.path.join(os.path.expanduser("~"), ".gemini", "bin", _bin("agy"))])
 
 
-def manager_default_bins() -> list[str]:
+def app_default_bins() -> list[str]:
     if os.name == "nt":
         return find_marker(os.path.join("resources", "bin", "language_server.exe"))
     rel = (
@@ -2104,7 +2104,7 @@ def ide_patch(path: str) -> bool:
 # Windows Accounts & Credential Storage
 # =============================================================================
 
-# Live logins remain opaque: CLI + Manager + Extension use Credential Manager; IDE uses state.vscdb.
+# Live logins remain opaque: CLI + App + Extension use Credential Manager; IDE uses state.vscdb.
 ACCT_PREFIX = "agy-manager:account:"
 CRED_TARGET = "gemini:antigravity"
 CRED_USER = "antigravity"
@@ -2296,7 +2296,7 @@ def _cli_cred_target(bundle: dict[str, Any]) -> str:
 
 
 def _read_live_cli_cred() -> tuple[str, bytes] | tuple[None, None]:
-    """Read the active CLI/Manager credential, mirroring Antigravity's slottedTokenStorage."""
+    """Read the active CLI/App credential, mirroring Antigravity's slottedTokenStorage."""
     unified_active = os.path.exists(_unified_session_flag_path())
     order = (CRED_UNIFIED_TARGET, CRED_TARGET) if unified_active else (CRED_TARGET, CRED_UNIFIED_TARGET)
     for target in order:
@@ -2308,11 +2308,11 @@ def _read_live_cli_cred() -> tuple[str, bytes] | tuple[None, None]:
 
 def _snapshot(target_type: str, ide_db: str | None = None) -> dict[str, Any]:
     saved_at = time.strftime("%Y-%m-%d %H:%M:%S")
-    if target_type == "cli-manager":
+    if target_type == "cli-app":
         cred_target, cred = _read_live_cli_cred()
         bundle: dict[str, Any] = {
             "version": 1,
-            "type": "cli-manager",
+            "type": "cli-app",
             "saved_at": saved_at,
             "cred": base64.b64encode(cred).decode() if cred else None,
         }
@@ -2330,7 +2330,7 @@ def _snapshot(target_type: str, ide_db: str | None = None) -> dict[str, Any]:
 
 
 def _apply(target_type: str, bundle: dict[str, Any]) -> None:
-    if target_type == "cli-manager":
+    if target_type == "cli-app":
         if bundle.get("cred"):
             target = _cli_cred_target(bundle)
             user = _CRED_SLOT_USERS[target]
@@ -2411,7 +2411,7 @@ def _cli_cred_object(bundle: dict[str, Any]) -> dict[str, Any] | None:
 
 def _account_email(target_type: str, bundle: dict[str, Any]) -> str | None:
     """Extract the canonical account email stored in a credential bundle, if any."""
-    if target_type == "cli-manager":
+    if target_type == "cli-app":
         obj = _cli_cred_object(bundle)
         if not obj:
             return None
@@ -2425,7 +2425,7 @@ def _account_email(target_type: str, bundle: dict[str, Any]) -> str | None:
 
 def _refresh_token(target_type: str, bundle: dict[str, Any]) -> str | None:
     """Extract the refresh token used to identify a saved profile."""
-    if target_type == "cli-manager":
+    if target_type == "cli-app":
         obj = _cli_cred_object(bundle)
         token = obj.get("token") if obj else None
         return token.get("refresh_token") if isinstance(token, dict) else None
@@ -2533,7 +2533,7 @@ def current_account(
     target_type: str, profiles: dict[str, dict[str, Any] | None] | None = None
 ) -> str | None:
     """Match the live login to a saved profile."""
-    if target_type not in ("cli-manager", "ide"):
+    if target_type not in ("cli-app", "ide"):
         return None
     live = _usage_live_bundle(target_type)
     if live is None:
@@ -2547,8 +2547,8 @@ def current_account(
 def _accounts_busy(target_type: str) -> list[str]:
     """Return apps that may cache or lock the active login."""
     busy: list[str] = []
-    if target_type == "cli-manager":
-        for target, label in (("manager", "Manager"), ("cli", "CLI")):
+    if target_type == "cli-app":
+        for target, label in (("app", "App"), ("cli", "CLI")):
             path = resolve(target, None)
             if path and is_locked(path):
                 busy.append(label)
@@ -2602,7 +2602,7 @@ def acct_save(target_type: str, name: str) -> int:
     if "/" in name:
         warn("account name can't contain '/'")
         return 1
-    if target_type == "cli-manager":
+    if target_type == "cli-app":
         snap = _snapshot(target_type)
         if not snap["cred"]:
             warn("no active login found to save - log in to Antigravity first")
@@ -2679,13 +2679,13 @@ def acct_logout(target_type: str) -> int:
         return 1
     _sync_current_profile(target_type, current_account(target_type), "first")
 
-    if target_type == "cli-manager":
+    if target_type == "cli-app":
         for target, _ in _CRED_SLOTS:
             cred_delete(target)
         _set_unified_session_flag(False)
         ok(
-            "live CLI + Manager + Extension login cleared locally (NOT revoked) - "
-            "launch Antigravity, sign into the next account, then `accounts cli-manager save <name>`"
+            "live CLI + App + Extension login cleared locally (NOT revoked) - "
+            "launch Antigravity, sign into the next account, then `accounts cli-app save <name>`"
         )
     elif target_type == "ide":
         try:
@@ -2706,7 +2706,7 @@ def acct_logout(target_type: str) -> int:
 # Quota & Usage Client
 # =============================================================================
 
-# CLI 1.5.28 and Manager 2.39.0: CodeAssistClient.fetchRetrieveUserQuotaSummary
+# CLI 1.5.28 and App 2.39.0: CodeAssistClient.fetchRetrieveUserQuotaSummary
 # marshals RetrieveUserQuotaSummaryRequest as JSON and POSTs to daily-cloudcode-pa.
 # The backend gates the Gemini Models summary group on the aidev_client + cl User-Agent tokens.
 # Public installed-app OAuth configuration also used by IDE getOAuth2Config;
@@ -2862,7 +2862,7 @@ def _unified_oauth_from_file(path: str, mtime_ns: int, size: int) -> tuple[str, 
 
 def _unified_oauth_client() -> tuple[str, str] | None:
     seen: set[str] = set()
-    for target in ("manager", "cli", "extension"):
+    for target in ("app", "cli", "extension"):
         path = resolve(target, None)
         if not path or not os.path.isfile(path):
             continue
@@ -2917,7 +2917,7 @@ def _usage_auth(target_type: str, bundle: dict[str, Any]) -> tuple[str | None, s
     refresh: str | None = None
     expiry: float | None = None
     try:
-        if target_type == "cli-manager":
+        if target_type == "cli-app":
             credentials = json.loads(base64.b64decode(bundle.get("cred") or "", validate=True))
             token = credentials.get("token", {})
             access = _usage_token(token.get("access_token"))
@@ -2985,7 +2985,7 @@ def _parse_usage(response: Any) -> list[dict[str, Any]]:
 
 def _profile_usage(target_type: str, bundle: dict[str, Any]) -> list[dict[str, Any]]:
     access, refresh, expiry = _usage_auth(target_type, bundle)
-    unified = target_type == "cli-manager" and _cli_cred_target(bundle) == CRED_UNIFIED_TARGET
+    unified = target_type == "cli-app" and _cli_cred_target(bundle) == CRED_UNIFIED_TARGET
     refreshed = False
     if not access or (expiry is not None and expiry <= time.time() + 30):
         access = _usage_refresh(refresh, unified=unified)
@@ -3156,7 +3156,7 @@ def _startup_usage() -> dict[str, Any]:
     if os.name != "nt":
         return {}
     results: dict[str, Any] = {"_errors": []}
-    for target_type in ("cli-manager", "ide"):
+    for target_type in ("cli-app", "ide"):
         try:
             results[target_type] = _check_usage(target_type)
         except Exception:
@@ -3184,7 +3184,7 @@ def _desktop_profiles_root() -> str:
     return os.path.expanduser("~/Library/Application Support/agy-manager/profiles")
 
 
-# Manager 2.19.1 macOS arm64: adrp/add x3 load the fallback filename;
+# App 2.19.1 macOS arm64: adrp/add x3 load the fallback filename;
 # mov x4,#29 supplies its length before filepath.Join. Use a 28-byte private
 # filename instead. The ADRP displacement varies with the executable layout.
 DESKTOP_TOKEN_GATE_ARM64 = Gate(
@@ -3263,7 +3263,7 @@ def _desktop_namespace_credentials(path: str, profile: str, check_only: bool = F
     if check_only:
         raise ValueError(
             "profile needs credential isolation repair — close its window, "
-            "then run accounts manager repair <name>"
+            "then run accounts app repair <name>"
         )
     with _mac_staged_binary(path) as backup, _mac_staged_binary(path) as staged:
         shutil.copy2(path, backup)
@@ -3560,10 +3560,10 @@ def desktop_profile_create(name: str, overrides: dict[str, str | None] | None = 
     profile = _desktop_profile_path(name)
     if os.path.lexists(profile):
         raise ValueError("profile already exists; use open to launch it")
-    source = resolve("manager", (overrides or {}).get("manager"))
+    source = resolve("app", (overrides or {}).get("app"))
     app = _mac_app_bundle(source) if source else None
     if not app:
-        raise ValueError("Antigravity desktop app not found (use --path-manager)")
+        raise ValueError("Antigravity desktop app not found (use --path-app)")
     with open(os.path.join(app, "Contents", "Info.plist"), "rb") as file_obj:
         plist = plistlib.load(file_obj)
     if plist.get("CFBundleShortVersionString") != _DESKTOP_SUPPORTED_VERSION:
@@ -3711,7 +3711,7 @@ def run_desktop_accounts(
             for name in names:
                 info(name)
             if not names:
-                info("no desktop profiles yet — use accounts manager create <name>")
+                info("no desktop profiles yet — use accounts app create <name>")
             return 0
         if len(argv) == 2 and argv[0] in ("create", "open", "repair"):
             action, profile_name = argv
@@ -3720,7 +3720,7 @@ def run_desktop_accounts(
             if action == "repair":
                 return desktop_profile_repair(profile_name)
             return desktop_profile_open(profile_name)
-        warn("usage: accounts manager <list|create <name>|open <name>|repair <name>> (macOS)")
+        warn("usage: accounts app <list|create <name>|open <name>|repair <name>> (macOS)")
         return 2
     except (OSError, ValueError, LookupError, subprocess.SubprocessError) as exc:
         warn(f"desktop profile error: {exc}")
@@ -3733,20 +3733,20 @@ def _warn_usage(usage_line: str) -> int:
 
 
 def run_accounts(argv: list[str], overrides: dict[str, str | None] | None = None) -> int:
-    if sys.platform == "darwin" and argv and argv[0] == "manager":
+    if sys.platform == "darwin" and argv and argv[0] == "app":
         return run_desktop_accounts(argv[1:], overrides)
     if os.name != "nt":
         warn("account management is Windows-only")
         return 2
     usage_summary = (
-        "accounts <cli-manager|ide> <list|save|use|rename|current|logout|rm|usage> [name1] [name2]"
+        "accounts <cli-app|ide> <list|save|use|rename|current|logout|rm|usage> [name1] [name2]"
     )
     if not argv:
         return _warn_usage(usage_summary)
 
     target_type = argv[0].lower()
-    if target_type not in ("cli-manager", "ide"):
-        warn(f"unknown account target '{target_type}' (choose: cli-manager | ide)")
+    if target_type not in ("cli-app", "ide"):
+        warn(f"unknown account target '{target_type}' (choose: cli-app | ide)")
         return _warn_usage(usage_summary)
 
     sub = (argv[1] if len(argv) > 1 else "list").lower()
@@ -3790,11 +3790,11 @@ SPEC: dict[str, dict[str, Any]] = {
         "status": functools.partial(gate_status, gate=CLI_GATE),
         "patch": functools.partial(gate_patch, gate=CLI_GATE, app="CLI"),
     },
-    "manager": {
-        "name": "Antigravity Manager",
-        "find": manager_default_bins,
-        "status": functools.partial(gate_status, gate=MANAGER_GATE),
-        "patch": functools.partial(gate_patch, gate=MANAGER_GATE, app="Manager"),
+    "app": {
+        "name": "Antigravity App",
+        "find": app_default_bins,
+        "status": functools.partial(gate_status, gate=APP_GATE),
+        "patch": functools.partial(gate_patch, gate=APP_GATE, app="App"),
     },
     "ide": {
         "name": "Antigravity IDE",
@@ -3970,7 +3970,7 @@ def _mac_restore_signature_snapshot(snapshot: str, app: str) -> None:
 
 def _mac_bundle_patch_states(app: str) -> dict[str, tuple[str, str]]:
     candidates = {
-        "manager": os.path.join(app, "Contents", "Resources", "bin", "language_server"),
+        "app": os.path.join(app, "Contents", "Resources", "bin", "language_server"),
         "ide": os.path.join(app, "Contents", "Resources", "app", "out", "main.js"),
     }
     states: dict[str, tuple[str, str]] = {}
@@ -4142,7 +4142,7 @@ def _mac_sign_transaction(
     bundles: list[str] = []
     for target, path in entries.items():
         actual = os.path.realpath(path)
-        if target in ("cli", "manager", "extension") and actual not in binaries:
+        if target in ("cli", "app", "extension") and actual not in binaries:
             binaries.append(actual)
         app = _mac_app_bundle(path)
         if app and app not in bundles:
@@ -4603,11 +4603,11 @@ def _render(console: Any, paths: dict[str, str | None], status: dict[str, str]) 
     from rich.panel import Panel
     from rich.table import Table
 
-    cur_cli_manager: str | None = None
+    cur_cli_app: str | None = None
     cur_ide: str | None = None
     if os.name == "nt":
         try:
-            cur_cli_manager = current_account("cli-manager")
+            cur_cli_app = current_account("cli-app")
             cur_ide = current_account("ide")
         except Exception:
             pass
@@ -4618,10 +4618,10 @@ def _render(console: Any, paths: dict[str, str | None], status: dict[str, str]) 
     table.add_column("Account", style="bold green", no_wrap=True)
     table.add_column("Location", style="dim", no_wrap=True, overflow="ellipsis", ratio=1)
 
-    for target in ("cli", "manager", "extension", "ide"):
+    for target in ("cli", "app", "extension", "ide"):
         path = paths[target]
         status_label = status[target]
-        account = cur_cli_manager if target in ("cli", "manager", "extension") else cur_ide
+        account = cur_cli_app if target in ("cli", "app", "extension") else cur_ide
         account_text = account if account else "[white dim]—[/]"
         table.add_row(
             SPEC[target]["name"],
@@ -4860,7 +4860,7 @@ def _accounts_submenu(
     from rich.panel import Panel
     from rich.table import Table
 
-    label = "CLI + Manager + Extension" if target_type == "cli-manager" else "IDE"
+    label = "CLI + App + Extension" if target_type == "cli-app" else "IDE"
     usage_cache = {} if usage is None else usage
     changed = False
 
@@ -5021,7 +5021,7 @@ def _accounts_menu(
                 style=qs,
                 qmark="»",
                 choices=[
-                    questionary.Choice("CLI + Manager + Extension", "cli-manager"),
+                    questionary.Choice("CLI + App + Extension", "cli-app"),
                     questionary.Choice("IDE", "ide"),
                     questionary.Choice("Back", "back"),
                 ],
@@ -5468,7 +5468,7 @@ def _interactive(
         if os.name != "nt":
             return
         has_tables = False
-        for target_type, label in (("cli-manager", "CLI + Manager + Extension"), ("ide", "IDE")):
+        for target_type, label in (("cli-app", "CLI + App + Extension"), ("ide", "IDE")):
             scope_usage = usage.get(target_type, {})
             if scope_usage:
                 has_tables = True
@@ -5611,8 +5611,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         nargs="?",
         help=(
             "menu (default) | status | patch | restore | "
-            "accounts manager <list|create|open|repair> [name] (macOS) | "
-            "accounts <cli-manager|ide> <list|save|use|rename|current|logout|rm|usage> [name1] [name2]"
+            "accounts app <list|create|open|repair> [name] (macOS) | "
+            "accounts <cli-app|ide> <list|save|use|rename|current|logout|rm|usage> [name1] [name2]"
         ),
     )
     parser.add_argument(

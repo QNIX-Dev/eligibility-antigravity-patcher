@@ -35,7 +35,7 @@
 
 `agy-manager` объединяет в себе ключевые инструменты для комфортной разработки в экосистеме Antigravity:
 
-- 🔓 **Обход региональных ограничений:** Отключение локальных заглушек доступности ("not available in your location") во всех ключевых компонентах (CLI, Manager, IDE и расширение для IDE).
+- 🔓 **Обход региональных ограничений:** Отключение локальных заглушек доступности ("not available in your location") во всех ключевых компонентах (CLI, App, IDE и расширение для IDE).
 - 👥 **Менеджер профилей авторизации и мониторинг квот:** Безопасное сохранение и быстрое переключение профилей в офлайне (Windows), запуск независимых изолированных профилей desktop-приложения (macOS), а также онлайн-отслеживание квот (5-часовые и недельные окна для групп моделей Gemini, Claude и GPT).
 - 🎨 **Интерактивный TUI:** Удобное консольное меню для управления патчами и профилями на базе библиотек `rich` и `questionary` с автоматическим отображением сводной таблицы квот прямо на главном экране.
 - ⚡ **Ядро без зависимостей:** Все основные консольные команды (патчинг, управление профилями и проверка квот) работают исключительно на стандартной библиотеке Python без сторонних пакетов.
@@ -82,7 +82,7 @@ cd eligibility-antigravity-patcher
 | `python manager.py status` | Проверить статус патча для всех приложений. |
 | `python manager.py patch` | Пропатчить все найденные приложения. |
 | `python manager.py restore` | Восстановить все приложения из оригинальных бэкапов. |
-| `python manager.py patch <cli\|manager\|ide\|extension>` | Пропатчить только выбранные приложения. |
+| `python manager.py patch <cli\|app\|ide\|extension>` | Пропатчить только выбранные приложения. |
 | `python manager.py accounts <область> <действие> [параметры]` | Управление профилями (Windows и macOS) и мониторинг квот (подробнее см. ниже). |
 
 > [!TIP]
@@ -121,12 +121,12 @@ cd eligibility-antigravity-patcher
 | Идентификатор | Приложение | Метод патчинга | Маркер поиска |
 | :---: | :--- | :--- | :--- |
 | **`cli`** | **Antigravity CLI** (`agy` / `agy.exe`) | Бинарный патч `agy` / `agy.exe`, нейтрализующий локальный гейт `hasValidAuth` и выбирающий ветку `eligible`. | `agy` / `agy.exe` |
-| **`manager`** | **Antigravity Manager** (Electron) | Бинарный патч Go-бэкенда `language_server` / `language_server.exe`, нейтрализующий гейт `hasValidAuth` и выбирающий успешную ветку. | `resources/bin/language_server` / `resources/bin/language_server.exe` |
+| **`app`** | **Antigravity App** (Electron) | Бинарный патч Go-бэкенда `language_server` / `language_server.exe`, нейтрализующий гейт `hasValidAuth` и выбирающий успешную ветку. | `resources/bin/language_server` / `resources/bin/language_server.exe` |
 | **`ide`** | **Antigravity IDE** (VS Code) | Патч минифицированного `main.js`, нейтрализующий локальный auth-гейт и выбирающий укороченную ветку аутентификации. | `resources/app/out/main.js` |
 | **`extension`** | **Antigravity Extension** (расширение) | Бинарный патч Go-бэкенда `agy` (`--hub`), нейтрализующий гейт `hasValidAuth` и выбирающий успешную ветку. | `.gemini/bin/agy` / `.gemini/bin/agy.exe` |
 
 > [!NOTE]
-> **Поддержка платформ:** Патчи `cli`, `manager`, `ide` и `extension` поддерживают Windows, Linux и macOS. Патч `cli` содержит отдельные x64- и arm64-сигнатуры машинного кода и автоматически выбирает нужную по архитектуре исполняемого файла. Патч `manager` устроен так же: x64-сигнатура предназначена для Windows x64, Linux x64 и Intel macOS, а отдельная arm64-сигнатура — Windows ARM64, Linux arm64 и macOS на Apple Silicon. Сигнатуры Manager проверены на сборках 2.40.0 для Windows, Linux и macOS обеих архитектур; выбирается архитектура самого бэкенда, а не операционной системы. Патч `ide` изменяет JavaScript и поэтому использует одну архитектурно-независимую сигнатуру на всех платформах. Патч `extension` повторно использует проверенные x64- и ARM64-гейты Manager, подтверждённые на бэкенде agy 1.5.30 (Windows x64 и macOS ARM64). Проверка запуска расширения и нативной подписи на macOS ещё требуется.
+> **Поддержка платформ:** Патчи `cli`, `app`, `ide` и `extension` поддерживают Windows, Linux и macOS. Патч `cli` содержит отдельные x64- и arm64-сигнатуры машинного кода и автоматически выбирает нужную по архитектуре исполняемого файла. Патч `app` устроен так же: x64-сигнатура предназначена для Windows x64, Linux x64 и Intel macOS, а отдельная arm64-сигнатура — Windows ARM64, Linux arm64 и macOS на Apple Silicon. Сигнатуры App проверены на сборках 2.40.0 для Windows, Linux и macOS обеих архитектур; выбирается архитектура самого бэкенда, а не операционной системы. Патч `ide` изменяет JavaScript и поэтому использует одну архитектурно-независимую сигнатуру на всех платформах. Патч `extension` повторно использует проверенные x64- и ARM64-гейты App, подтверждённые на бэкенде agy 1.5.30 (Windows x64 и macOS ARM64). Проверка запуска расширения и нативной подписи на macOS ещё требуется.
 >
 > В Linux автопоиск сканирует стандартные префиксы установки (`/opt`, `/usr/share`, `/usr/lib`, `~/.local/share`, `~/.local/bin`, каталог лаунчера `antigravity` и `antigravity-ide` из `PATH`). В macOS сканируются `.app`-бандлы в `/Applications` и `~/Applications` (бинарники лежат внутри `Contents/Resources/`); после патча подпись обновляется в порядке «изнутри наружу», а общий bundle подписывается только после всех выбранных targets. Для `extension` автопоиск сканирует каталог `~/.gemini/bin/` независимо от системного `PATH`. Для нестандартных путей укажите их вручную с помощью флагов командной строки (например, `--path-cli` или `--path-extension`). Перед патчем закройте приложения, чтобы избежать блокировок файлов. Управление аккаунтами и проверка квот (`accounts`) поддерживают сохранённые авторизации в Windows; macOS поддерживает изолированные desktop-профили.
 
@@ -147,10 +147,10 @@ cd eligibility-antigravity-patcher
 На **Apple Silicon (Antigravity 2.19.1)** можно одновременно запускать несколько окон приложения с разными Google-аккаунтами. Для каждого профиля создаётся отдельная локально подписанная копия приложения (`~650 МБ`) со своим состоянием окон, настройками, историей и приватным файлом авторизации в `~/.gemini/agy-profile-<hash>`.
 
 ```bash
-python manager.py accounts manager create work     # Создать новый профиль
-python manager.py accounts manager open work       # Запустить окно профиля (войдите в нужный аккаунт)
-python manager.py accounts manager list            # Список профилей
-python manager.py accounts manager repair work     # Обновить профиль до актуального формата изоляции
+python manager.py accounts app create work     # Создать новый профиль
+python manager.py accounts app open work       # Запустить окно профиля (войдите в нужный аккаунт)
+python manager.py accounts app list            # Список профилей
+python manager.py accounts app repair work     # Обновить профиль до актуального формата изоляции
 ```
 
 > [!TIP]
@@ -160,7 +160,7 @@ python manager.py accounts manager repair work     # Обновить профи
 
 ### Области управления в Windows
 Управление сессиями разделено на две независимые области:
-1. **CLI + Manager + Extension** (используют общий токен доступа в Windows Credential Manager).
+1. **CLI + App + Extension** (используют общий токен доступа в Windows Credential Manager).
 2. **IDE** (использует собственные ключи авторизации в SQLite базе данных `state.vscdb` внутри VS Code).
 
 Это разделение позволяет независимо переключать профили для разных инструментов, запрашивать их квоты и избегает конфликтов блокировки файлов.
@@ -177,27 +177,27 @@ python manager.py accounts manager repair work     # Обновить профи
 1. **Сводка квот при старте (Windows):** Автоматически опрашивает квоты для всех сохранённых профилей и активных сессий, выводя сводные таблицы прямо на главном дашборде.
 2. **Обновление по требованию (Windows):** Пункт **Refresh quotas** в главном меню обновляет данные квот для обеих областей. В macOS и Linux этот пункт скрыт, а дашборд поясняет, что мониторинг квот доступен только в Windows.
 3. **Управление через меню аккаунтов (Manage accounts):**
-   - **Windows:** выбор области (**CLI + Manager + Extension** или **IDE**), просмотр таблицы квот и доступные действия (**Check usage / quota**, **Save current login as…**, **Switch to…**, **Rename…**, **Sign out locally**, **Remove…**).
+   - **Windows:** выбор области (**CLI + App + Extension** или **IDE**), просмотр таблицы квот и доступные действия (**Check usage / quota**, **Save current login as…**, **Switch to…**, **Rename…**, **Sign out locally**, **Remove…**).
    - **macOS:** создание, запуск, просмотр списка и исправление (`repair`) изолированных desktop-профилей.
 
 ### Использование в командной строке (CLI)
 
-- **macOS (профили desktop):** `python manager.py accounts manager <create|open|list|repair> [имя]`
-- **Windows (сессии и квоты):** `python manager.py accounts <cli-manager|ide> <действие> [параметры]`
+- **macOS (профили desktop):** `python manager.py accounts app <create|open|list|repair> [имя]`
+- **Windows (сессии и квоты):** `python manager.py accounts <cli-app|ide> <действие> [параметры]`
 
 > [!NOTE]
-> Область `cli-manager` объединяет CLI, Manager и Extension, использующие общую авторизацию.
+> Область `cli-app` объединяет CLI, App и Extension, использующие общую авторизацию.
 
 | Действие (Windows) | Пример команды | Описание |
 | :--- | :--- | :--- |
-| `usage [имя]` | `python manager.py accounts cli-manager usage` | Получить подробную сводку квот (остаток процентов, таймер и время сброса) для всех сохранённых профилей и активной сессии (или конкретного профиля). |
-| `list` (или `ls`) | `python manager.py accounts cli-manager list` | Список сохранённых профилей для выбранной области с отметкой активного (`●`). |
-| `save <имя>` | `python manager.py accounts cli-manager save work` | Сохранить текущую активную сессию под указанным именем. |
-| `use <имя>` (или `switch`) | `python manager.py accounts cli-manager use personal` | Переключиться на сохранённый профиль. |
-| `logout` | `python manager.py accounts cli-manager logout` | Выйти из текущей сессии локально (чтобы войти в другой аккаунт). |
-| `rename <старое> <новое>` | `python manager.py accounts cli-manager rename work personal` | Переименовать сохранённый профиль. |
-| `rm <имя>` | `python manager.py accounts cli-manager rm work` | Удалить сохранённый профиль. |
-| `current` (или `who`) | `python manager.py accounts cli-manager current` | Показать имя текущего активного профиля. |
+| `usage [имя]` | `python manager.py accounts cli-app usage` | Получить подробную сводку квот (остаток процентов, таймер и время сброса) для всех сохранённых профилей и активной сессии (или конкретного профиля). |
+| `list` (или `ls`) | `python manager.py accounts cli-app list` | Список сохранённых профилей для выбранной области с отметкой активного (`●`). |
+| `save <имя>` | `python manager.py accounts cli-app save work` | Сохранить текущую активную сессию под указанным именем. |
+| `use <имя>` (или `switch`) | `python manager.py accounts cli-app use personal` | Переключиться на сохранённый профиль. |
+| `logout` | `python manager.py accounts cli-app logout` | Выйти из текущей сессии локально (чтобы войти в другой аккаунт). |
+| `rename <старое> <новое>` | `python manager.py accounts cli-app rename work personal` | Переименовать сохранённый профиль. |
+| `rm <имя>` | `python manager.py accounts cli-app rm work` | Удалить сохранённый профиль. |
+| `current` (или `who`) | `python manager.py accounts cli-app current` | Показать имя текущего активного профиля. |
 
 ---
 
@@ -215,14 +215,14 @@ CLI проверяет при запуске поле `hasValidAuth` (байт �
 </details>
 
 <details>
-<summary>📦 <b>Патч Manager (`language_server.exe` Go-бэкенд)</b></summary>
+<summary>📦 <b>Патч App (`language_server.exe` Go-бэкенд)</b></summary>
 
-Менеджер общается с локальным Go-бэкендом `language_server.exe` по протоколу connect-rpc. Вердикт `hasValidAuth` (байт по смещению `+8` в AuthResult) определяется в единственном корневом месте — функции `authclient.(*PersonalAuthValidator).Validate`.
+Electron-приложение Antigravity App общается с локальным Go-бэкендом `language_server.exe` по протоколу connect-rpc. Вердикт `hasValidAuth` (байт по смещению `+8` в AuthResult) определяется в единственном корневом месте — функции `authclient.(*PersonalAuthValidator).Validate`.
 
-1. **Сборки x64:** Патчер находит границы `authclient.(*PersonalAuthValidator).Validate` через `gopclntab` и ищет внутри функции уникальную проверку: `cmp byte ptr [reg+8],0` → `je` (пропускает успешную ветку) → `mov tmp,[rsp+disp]` → `mov [reg+0x60],tmp`. Поиск не зависит от выбора регистров и стекового смещения (`disp8`/`disp32`). Проверено на Manager 2.40.0 (Windows, Linux и macOS x64) и agy 1.5.30 для Windows, Linux (glibc и musl) и macOS x64.
+1. **Сборки x64:** Патчер находит границы `authclient.(*PersonalAuthValidator).Validate` через `gopclntab` и ищет внутри функции уникальную проверку: `cmp byte ptr [reg+8],0` → `je` (пропускает успешную ветку) → `mov tmp,[rsp+disp]` → `mov [reg+0x60],tmp`. Поиск не зависит от выбора регистров и стекового смещения (`disp8`/`disp32`). Проверено на App 2.40.0 (Windows, Linux и macOS x64) и agy 1.5.30 для Windows, Linux (glibc и musl) и macOS x64.
 2. Проверка вместе с переходом перезаписывается на `mov byte ptr [reg+8],1` + `NOP`: флаг принудительно выставляется в `true`, а условный переход устраняется, поэтому выполнение продолжается по успешной ветке.
 3. Результат этого валидатора возвращает `GetAuthStatus` и используется функцией логина, поэтому обе точки получают один и тот же принудительно успешный вердикт как при первом входе, так и при последующих перезапусках.
-4. **Сборки arm64** (Windows ARM64, Linux arm64, macOS на Apple Silicon) находят тот же гейт внутри `authclient.(*PersonalAuthValidator).Validate` через `gopclntab`: `ldrb wF,[xB,#8]` → `tbz wF,#0,skip` → `ldp/ldr [sp,#imm]` → `stp/str [xB,#0x60]`. Патч переписывает `ldrb;tbz` в `mov wF,#1 ; strb wF,[xB,#8]` под фактические регистры, выделенные компилятором, не привязываясь к стековому смещению. Проверено на Manager 2.40.0 (Windows, Linux и macOS ARM64) и agy 1.5.30 (Windows, Linux glibc/musl, macOS ARM64); `MultiGate` автоматически выбирает x64- или arm64-сканер.
+4. **Сборки arm64** (Windows ARM64, Linux arm64, macOS на Apple Silicon) находят тот же гейт внутри `authclient.(*PersonalAuthValidator).Validate` через `gopclntab`: `ldrb wF,[xB,#8]` → `tbz wF,#0,skip` → `ldp/ldr [sp,#imm]` → `stp/str [xB,#0x60]`. Патч переписывает `ldrb;tbz` в `mov wF,#1 ; strb wF,[xB,#8]` под фактические регистры, выделенные компилятором, не привязываясь к стековому смещению. Проверено на App 2.40.0 (Windows, Linux и macOS ARM64) и agy 1.5.30 (Windows, Linux glibc/musl, macOS ARM64); `MultiGate` автоматически выбирает x64- или arm64-сканер.
 5. **Изоляция авторизации профилей (macOS ARM64):** Патчер находит конструктор пути fallback-токена в backend 2.19.1: `adrp/add x3` → `mov x4,#29` → `stp x3,x4` → `filepath.Join`. Адрес файла вычисляется через сегменты Mach-O, исходная строка проверяется и заменяется на 28-байтовое имя профиля, а длина переписывается на `mov x4,#28`. Неоднозначные или неподдерживаемые сигнатуры останавливают операцию без модификации файла.
 </details>
 
@@ -231,10 +231,10 @@ CLI проверяет при запуске поле `hasValidAuth` (байт �
 
 Расширение Google Antigravity запускает загруженный бинарник `agy` с флагом `--hub` и обслуживает интерфейс через локальный HTTP-сервер. Веб-интерфейс вызывает connect-rpc методы `Login` и `GetAuthStatus` language server, проверяет `authResult.hasValidAuth` и при отказе отображает экран недоступности аккаунта.
 
-1. **Сборки x64:** Таргет повторно использует `gopclntab`-сканер Manager для `authclient.(*PersonalAuthValidator).Validate`: `cmp byte ptr [reg+8],0` → `je` → `mov tmp,[rsp+disp]` → `mov [reg+0x60],tmp` (независимо от регистров и смещения в стеке). Проверено на бэкенде agy 1.5.30 для Windows, Linux (glibc и musl) и macOS x64.
+1. **Сборки x64:** Таргет повторно использует `gopclntab`-сканер App для `authclient.(*PersonalAuthValidator).Validate`: `cmp byte ptr [reg+8],0` → `je` → `mov tmp,[rsp+disp]` → `mov [reg+0x60],tmp` (независимо от регистров и смещения в стеке). Проверено на бэкенде agy 1.5.30 для Windows, Linux (glibc и musl) и macOS x64.
 2. Проверка и условный переход перезаписываются на `mov byte ptr [reg+8],1` + `NOP`: флаг принудительно выставляется в `true`, а выполнение направляется по успешной ветке.
 3. В результате методы `Login` и `GetAuthStatus` возвращают положительный вердикт напрямую в интерфейс хаба независимо от терминального гейта обычного CLI.
-4. **Сборки ARM64:** Таргет повторно использует `gopclntab`-сканер Manager для AArch64: `ldrb wF,[xB,#8]` → `tbz wF,#0,skip` → `ldp/ldr [sp,#imm]` → `stp/str [xB,#0x60]`. Замена `ldrb;tbz` на `mov wF,#1 ; strb wF,[xB,#8]` устанавливает флаг и продолжает успешную ветку независимо от распределения регистров и стека. На временных копиях всех официальных сборок agy 1.5.30 (Windows, Linux glibc/musl, macOS ARM64) проверены уникальность совпадения, patch/status/restore, сохранность исходного бэкапа и совместное применение CLI/Extension; после восстановления SHA-256 совпадает с оригиналом. Эти проверки выполнены на Windows; запуск расширения и нативная подпись на macOS ещё не проверены.
+4. **Сборки ARM64:** Таргет повторно использует `gopclntab`-сканер App для AArch64: `ldrb wF,[xB,#8]` → `tbz wF,#0,skip` → `ldp/ldr [sp,#imm]` → `stp/str [xB,#0x60]`. Замена `ldrb;tbz` на `mov wF,#1 ; strb wF,[xB,#8]` устанавливает флаг и продолжает успешную ветку независимо от распределения регистров и стека. На временных копиях всех официальных сборок agy 1.5.30 (Windows, Linux glibc/musl, macOS ARM64) проверены уникальность совпадения, patch/status/restore, сохранность исходного бэкапа и совместное применение CLI/Extension; после восстановления SHA-256 совпадает с оригиналом. Эти проверки выполнены на Windows; запуск расширения и нативная подпись на macOS ещё не проверены.
 </details>
 
 <details>
@@ -250,11 +250,11 @@ CLI проверяет при запуске поле `hasValidAuth` (байт �
 
 Механизм переключения аккаунтов работает полностью локально и офлайн, не обращаясь к серверам авторизации (штатный выход из приложения инвалидирует токен на стороне сервера).
 
-1. **Разделение хранилищ:** Токены CLI + Manager + Extension берутся из Windows Credential Manager (`gemini:antigravity` и `gemini:antigravity-unified` с учётом маркера активного слота `~/.gemini/antigravity-unified-session` в Antigravity 2.41+). Токены IDE вычитываются из SQLite базы данных VS Code `state.vscdb` (ключи `antigravityUnifiedStateSync.*`).
-2. **Безопасное хранение:** При сохранении профиля данные шифруются/кодируются и записываются обратно в Credential Manager под уникальным именем с префиксом `agy-manager:account:cli-manager:<name>` или `agy-manager:account:ide:<name>`.
+1. **Разделение хранилищ:** Токены CLI + App + Extension берутся из Windows Credential Manager (`gemini:antigravity` и `gemini:antigravity-unified` с учётом маркера активного слота `~/.gemini/antigravity-unified-session` в Antigravity 2.41+). Токены IDE вычитываются из SQLite базы данных VS Code `state.vscdb` (ключи `antigravityUnifiedStateSync.*`).
+2. **Безопасное хранение:** При сохранении профиля данные шифруются/кодируются и записываются обратно в Credential Manager под уникальным именем с префиксом `agy-manager:account:cli-app:<name>` или `agy-manager:account:ide:<name>`.
 3. **Обход лимитов размера:** generic-записи в Credential Manager ограничены размером в 2560 байт, в то время как JSON-сессия IDE может превышать 8 КБ. Профили IDE автоматически шардируются на части по 2000 байт и сохраняются в виде пронумерованных записей (`.../<index>`).
 4. **Синхронизация и защита от перезаписи:** Перед применением нового профиля текущий активный профиль автоматически синхронизируется, чтобы сохранить любые ротированные ключи сессии.
-5. **Актуальные квоты:** Запрос клиента и схема ответа проверены в Windows x64 CLI 1.5.28 и Manager 2.39.0. Патчер обращается к endpoint Google `daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary` с заголовком `User-Agent` клиента `aidev_client`, используя только стандартную библиотеку и при необходимости обновляя истёкший OAuth-токен в памяти. Сохранённые снимки кредитов/статуса IDE не используются как актуальные квоты. Этот внутренний API может измениться; неподдерживаемые ответы обрабатываются без выдумывания значений квот.
+5. **Актуальные квоты:** Запрос клиента и схема ответа проверены в Windows x64 CLI 1.5.28 и App 2.39.0. Патчер обращается к endpoint Google `daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary` с заголовком `User-Agent` клиента `aidev_client`, используя только стандартную библиотеку и при необходимости обновляя истёкший OAuth-токен в памяти. Сохранённые снимки кредитов/статуса IDE не используются как актуальные квоты. Этот внутренний API может измениться; неподдерживаемые ответы обрабатываются без выдумывания значений квот.
 6. **Изоляция профилей macOS:** Для каждого профиля создаётся отдельная копия приложения со своим каталогом данных и файлом токена `~/.gemini/agy-profile-<hash>`. Helper-бинарники получают необходимые entitlements и локальную подпись.
 </details>
 
@@ -275,7 +275,7 @@ CLI проверяет при запуске поле `hasValidAuth` (байт �
 
 - **Совместимость версий:** Работоспособность патчера гарантируется только на **актуальных** версиях приложений. Он завязан на бинарные сигнатуры конкретных сборок, поэтому на устаревших версиях может не находить нужные инструкции и просто ничего не делать — статус отобразится как `unknown`, а файл останется нетронутым (безопасный отказ). В этом случае обновите приложение до последней версии.
 - **Сброс при обновлениях:** При обновлении приложений пропатченные файлы будут перезаписаны оригинальными. Достаточно повторно запустить `python manager.py patch`.
-- **Блокировка файлов и процессов:** Перед патчингом или переключением аккаунтов обязательно закройте все целевые приложения соответствующей области (CLI, Manager, IDE или редактор с установленным расширением). В противном случае операционная система заблокирует доступ к файлам, либо запущенное приложение перезапишет восстановленные токены из своего кэша в оперативной памяти.
+- **Блокировка файлов и процессов:** Перед патчингом или переключением аккаунтов обязательно закройте все целевые приложения соответствующей области (CLI, App, IDE или редактор с установленным расширением). В противном случае операционная система заблокирует доступ к файлам, либо запущенное приложение перезапишет восстановленные токены из своего кэша в оперативной памяти.
 - **Безопасность токенов:** Учётные данные и профили хранятся в Windows Credential Manager и локальной базе SQLite. При проверке квот access token передаётся только сервису квот Google, а refresh token — только OAuth-сервису Google по HTTPS. Токены и необработанные ответы сервисов не печатаются, перенаправления запрещены, обновлённые учётные данные не записываются обратно в сохранённый или активный профиль. Учётные данные не передаются сторонним сервисам.
 - **Условия использования:** Изменение проприетарного кода приложений может нарушать условия использования (ToS). Данный проект создан исключительно в образовательных целях — используйте его под свою ответственность.
 

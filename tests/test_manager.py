@@ -270,7 +270,7 @@ def _go_cli_fixture(arch="x64"):
 
 
 def _go_validator_fixture(arch="x64"):
-    """Build real Manager 2.40.0 / agy 1.5.30 PersonalAuthValidator.Validate code."""
+    """Build real App 2.40.0 / agy 1.5.30 PersonalAuthValidator.Validate code."""
     if arch == "x64":
         # Real bytes: cmp byte[rax+8],0 ; je +0x10 ; mov rdx,[rsp+0x90] ; mov [rax+0x60],rdx ; ... ; ret
         fn_code = bytes.fromhex("807808007410488b94249000000048895060") + b"\x90" * 4 + b"\xc3"
@@ -308,7 +308,7 @@ class SignatureAndFormatTests(unittest.TestCase):
             val_funcs, val_code, val_rel, val_fix = _go_validator_fixture(arch)
             for target_name, multi, funcs, code, rel, expected_fix in (
                 ("cli", manager.CLI_GATE, cli_funcs, cli_code, cli_rel, cli_fix),
-                ("manager", manager.MANAGER_GATE, val_funcs, val_code, val_rel, val_fix),
+                ("app", manager.APP_GATE, val_funcs, val_code, val_rel, val_fix),
                 ("extension", manager.EXTENSION_GATE, val_funcs, val_code, val_rel, val_fix),
             ):
                 with self.subTest(fmt=fmt, arch=arch, target=target_name):
@@ -728,10 +728,10 @@ class TransactionAndBackupTests(unittest.TestCase):
                 with (self.subTest(err=msg), contextlib.redirect_stdout(io.StringIO()) as out,
                       mock.patch("builtins.open", side_effect=err),
                       mock.patch.object(manager, "make_backup") as backup):
-                    self.assertFalse(manager.gate_patch(path, gate, "Manager"))
+                    self.assertFalse(manager.gate_patch(path, gate, "App"))
                 backup.assert_not_called()
                 self.assertIn(msg, out.getvalue())
-                self.assertEqual("close Manager" in out.getvalue(), in_use)
+                self.assertEqual("close App" in out.getvalue(), in_use)
 
         with (mock.patch.object(manager.sys, "platform", "darwin"),
               mock.patch.object(manager.os, "geteuid", return_value=0, create=True),
@@ -869,7 +869,7 @@ class MacCodeSigningTests(unittest.TestCase):
             # Inside-out order: binaries first, shared bundle once
             calls = []
             with mock.patch.object(manager, "_mac_codesign", side_effect=lambda p, bundle=False: calls.append((p, bundle))):
-                manager._mac_sign_transaction({"cli": agy, "manager": language_server, "ide": main_js, "extension": ext})
+                manager._mac_sign_transaction({"cli": agy, "app": language_server, "ide": main_js, "extension": ext})
             self.assertEqual(calls, [(agy, False), (language_server, False), (ext, False), (app, True)])
 
             # Signing failure restores every modified signature file
@@ -879,7 +879,7 @@ class MacCodeSigningTests(unittest.TestCase):
                     raise OSError("sign failure")
                 _write(path, b"bad-bin")
             with mock.patch.object(manager, "_mac_codesign", side_effect=fail_bundle), self.assertRaises(OSError):
-                manager._mac_sign_transaction({"manager": language_server})
+                manager._mac_sign_transaction({"app": language_server})
             with open(main, "rb") as f:
                 self.assertEqual(f.read(), b"vendor-main-signature")
             with open(signature, "rb") as f:
@@ -937,7 +937,7 @@ class MacCodeSigningTests(unittest.TestCase):
                 if action == "get": return b"\x00\xffval"
                 if action == "remove" and path == paths[1]: raise OSError("denied")
             with mock.patch.object(manager, "_mac_xattr", side_effect=op) as xattr, self.assertRaises(OSError):
-                manager._mac_remove_quarantine({"cli": paths[0], "manager": paths[1]})
+                manager._mac_remove_quarantine({"cli": paths[0], "app": paths[1]})
             self.assertEqual(xattr.call_args_list[-1], mock.call("set", paths[0], attr, b"\x00\xffval"))
 
 
@@ -987,7 +987,7 @@ class DesktopProfileTests(unittest.TestCase):
             _, server, archive = self.fixture(tmp)
             with open(archive, "rb") as f:
                 orig_asar = f.read()
-            self.assertEqual(manager.desktop_profile_create("work", {"manager": server}), 0)
+            self.assertEqual(manager.desktop_profile_create("work", {"app": server}), 0)
             profile = manager._desktop_profile_path("work")
             copied_app = os.path.join(profile, "Antigravity.app")
             with open(os.path.join(copied_app, "Contents", "Info.plist"), "rb") as f:
@@ -1034,7 +1034,7 @@ class DesktopProfileTests(unittest.TestCase):
             # Failed signing never publishes profile
             with mock.patch.object(manager, "_desktop_profile_sign", side_effect=OSError("sign failed")):
                 with self.assertRaises(OSError):
-                    manager.desktop_profile_create("work", {"manager": server})
+                    manager.desktop_profile_create("work", {"app": server})
             self.assertEqual(os.listdir(manager._desktop_profiles_root()), [])
 
             # Corrupted or unsupported ASAR rejected before copying
@@ -1044,7 +1044,7 @@ class DesktopProfileTests(unittest.TestCase):
                 manager._asar_content(header, damaged, "dist/main.js")
             manager._asar_write(archive, header, payload, {"dist/main.js": "unsupported"})
             with mock.patch.object(manager.shutil, "copytree") as copy, self.assertRaises(ValueError):
-                manager.desktop_profile_create("work", {"manager": server})
+                manager.desktop_profile_create("work", {"app": server})
             copy.assert_not_called()
 
         # Root refused
@@ -1101,7 +1101,7 @@ class DesktopProfileTests(unittest.TestCase):
             patched[0x240:0x240 + len(val_fix)] = val_fix
             _write(server, patched)
             _write(server + manager.BAK, original)
-            self.assertEqual(manager.desktop_profile_create("work", {"manager": server}), 0)
+            self.assertEqual(manager.desktop_profile_create("work", {"app": server}), 0)
 
             profile = manager._desktop_profile_path("work")
             copied = os.path.join(profile, "Antigravity.app", "Contents", "Resources", "bin", "language_server")
@@ -1110,15 +1110,15 @@ class DesktopProfileTests(unittest.TestCase):
 
             # Restore signing failure rolls back binary; retry succeeds & keeps credential isolation
             with mock.patch.object(manager, "_mac_sign_transaction", side_effect=OSError("sign failed")):
-                self.assertEqual(manager.run("restore", ["manager"], {"manager": copied}), 1)
+                self.assertEqual(manager.run("restore", ["app"], {"app": copied}), 1)
             with open(copied, "rb") as f:
                 self.assertEqual(f.read(), before)
             with (mock.patch.object(manager, "_mac_sign_transaction") as sign,
                   mock.patch.object(manager, "_mac_restore_bundle_signature") as vendor_restore):
-                self.assertEqual(manager.run("restore", ["manager"], {"manager": copied}), 0)
-                sign.assert_called_once_with({"manager": copied})
+                self.assertEqual(manager.run("restore", ["app"], {"app": copied}), 0)
+                sign.assert_called_once_with({"app": copied})
                 vendor_restore.assert_not_called()
-            self.assertEqual(manager.gate_status(copied, manager.MANAGER_GATE), "unpatched")
+            self.assertEqual(manager.gate_status(copied, manager.APP_GATE), "unpatched")
             manager._desktop_namespace_credentials(copied, profile, check_only=True)
 
             # Unsafe external backup is refused on restore
@@ -1188,7 +1188,7 @@ class AccountAndUsageTests(unittest.TestCase):
               mock.patch.object(manager, "profile_load", side_effect=lambda _, n: bundles[n]) as load,
               mock.patch.object(manager, "cred_read", return_value=live),
               contextlib.redirect_stdout(io.StringIO())):
-            self.assertEqual(manager.acct_list("cli-manager"), 0)
+            self.assertEqual(manager.acct_list("cli-app"), 0)
         self.assertEqual(load.call_count, 2)
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -1227,9 +1227,9 @@ class AccountAndUsageTests(unittest.TestCase):
         )
         for case, profiles, raw_live, expected in match_cases:
             with self.subTest(case=case), mock.patch.object(manager, "cred_read", return_value=raw_live):
-                self.assertEqual(manager.current_account("cli-manager", profiles), expected)
+                self.assertEqual(manager.current_account("cli-app", profiles), expected)
 
-    def test_cli_manager_unified_credential_slots(self):
+    def test_cli_app_unified_credential_slots(self):
         legacy_raw = base64.b64decode(self._bundle(refresh_token="legacy-rt")["cred"])
         unified_raw = base64.b64decode(self._bundle(refresh_token="unified-rt")["cred"])
         with tempfile.TemporaryDirectory() as tmp:
@@ -1255,38 +1255,38 @@ class AccountAndUsageTests(unittest.TestCase):
                   contextlib.redirect_stdout(io.StringIO())):
                 # Only unified credential exists (even if marker absent) -> snapshot finds it.
                 store[manager.CRED_UNIFIED_TARGET] = (unified_raw, manager.CRED_UNIFIED_USER)
-                snap_unified = manager._snapshot("cli-manager")
+                snap_unified = manager._snapshot("cli-app")
                 self.assertEqual(snap_unified.get("cred_target"), manager.CRED_UNIFIED_TARGET)
                 self.assertEqual(base64.b64decode(snap_unified["cred"]), unified_raw)
 
                 # Both slots exist -> marker selects active slot (mirroring slottedTokenStorage).
                 store[manager.CRED_TARGET] = (legacy_raw, manager.CRED_USER)
-                self.assertEqual(base64.b64decode(manager._snapshot("cli-manager")["cred"]), legacy_raw)
-                self.assertNotIn("cred_target", manager._snapshot("cli-manager"))
+                self.assertEqual(base64.b64decode(manager._snapshot("cli-app")["cred"]), legacy_raw)
+                self.assertNotIn("cred_target", manager._snapshot("cli-app"))
                 with open(flag, "wb"):
                     pass
-                self.assertEqual(base64.b64decode(manager._snapshot("cli-manager")["cred"]), unified_raw)
+                self.assertEqual(base64.b64decode(manager._snapshot("cli-app")["cred"]), unified_raw)
 
                 # Apply legacy bundle (without cred_target, backwards-compatible) -> clears unified + marker.
                 legacy_bundle = self._bundle(refresh_token="legacy-rt")
-                manager._apply("cli-manager", legacy_bundle)
+                manager._apply("cli-app", legacy_bundle)
                 self.assertEqual(store, {manager.CRED_TARGET: (legacy_raw, manager.CRED_USER)})
                 self.assertFalse(os.path.exists(flag))
 
                 # Apply unified bundle -> writes unified slot, creates marker, removes legacy slot.
-                manager._apply("cli-manager", snap_unified)
+                manager._apply("cli-app", snap_unified)
                 self.assertEqual(store, {manager.CRED_UNIFIED_TARGET: (unified_raw, manager.CRED_UNIFIED_USER)})
                 self.assertTrue(os.path.exists(flag))
 
                 # Unknown cred_target in bundle never writes to an arbitrary target.
-                manager._apply("cli-manager", {**legacy_bundle, "cred_target": "arbitrary:target"})
+                manager._apply("cli-app", {**legacy_bundle, "cred_target": "arbitrary:target"})
                 self.assertEqual(list(store), [manager.CRED_TARGET])
 
                 # Logout clears both slots and marker.
                 store[manager.CRED_UNIFIED_TARGET] = (unified_raw, manager.CRED_UNIFIED_USER)
                 with open(flag, "wb"):
                     pass
-                self.assertEqual(manager.acct_logout("cli-manager"), 0)
+                self.assertEqual(manager.acct_logout("cli-app"), 0)
                 self.assertEqual(store, {})
                 self.assertFalse(os.path.exists(flag))
 
@@ -1309,10 +1309,10 @@ class AccountAndUsageTests(unittest.TestCase):
         with (mock.patch.object(manager, "profile_bundles", return_value={"personal": cli}) as load,
               mock.patch.object(manager, "cred_read", return_value=raw_cli),
               mock.patch.object(manager, "_profile_usage", return_value=[]) as fetch):
-            res = manager._check_usage("cli-manager")
+            res = manager._check_usage("cli-app")
         self.assertEqual(set(res), {"personal"})
         self.assertTrue(res["personal"]["active"])
-        fetch.assert_called_once(); load.assert_called_once_with("cli-manager")
+        fetch.assert_called_once(); load.assert_called_once_with("cli-app")
         self.assertEqual(fetch.call_args.args[1]["cred"], live_cli["cred"])
 
         with mock.patch.object(manager.os, "name", "posix"), mock.patch.object(manager, "profile_bundles") as load:
@@ -1328,13 +1328,13 @@ class AccountAndUsageTests(unittest.TestCase):
         }
         unified_403 = {**self._bundle(), "cred_target": manager.CRED_UNIFIED_TARGET}
         cases = (
-            ("expired CLI", "cli-manager", self._bundle(expiry="2000-01-01T00:00:00Z"), [refreshed, self._summary()], False),
-            ("expired unified CLI", "cli-manager", unified_expired, [refreshed, self._summary()], False),
-            ("unified CLI 403 downscope", "cli-manager", unified_403, [manager._UsageHTTPError(403), refreshed, self._summary()], False),
+            ("expired CLI", "cli-app", self._bundle(expiry="2000-01-01T00:00:00Z"), [refreshed, self._summary()], False),
+            ("expired unified CLI", "cli-app", unified_expired, [refreshed, self._summary()], False),
+            ("unified CLI 403 downscope", "cli-app", unified_403, [manager._UsageHTTPError(403), refreshed, self._summary()], False),
             ("saved IDE", "ide", ide, [refreshed, self._summary()], False),
-            ("401 retry", "cli-manager", self._bundle(), [manager._UsageHTTPError(401), refreshed, self._summary()], False),
-            ("403 fail", "cli-manager", self._bundle(), [manager._UsageHTTPError(403)], True),
-            ("401 repeated", "cli-manager", self._bundle(), [manager._UsageHTTPError(401), refreshed, manager._UsageHTTPError(401)], True),
+            ("401 retry", "cli-app", self._bundle(), [manager._UsageHTTPError(401), refreshed, self._summary()], False),
+            ("403 fail", "cli-app", self._bundle(), [manager._UsageHTTPError(403)], True),
+            ("401 repeated", "cli-app", self._bundle(), [manager._UsageHTTPError(401), refreshed, manager._UsageHTTPError(401)], True),
         )
         with (mock.patch.object(manager, "cred_write", side_effect=AssertionError("unexpected write")),
               mock.patch.object(manager, "profile_save", side_effect=AssertionError("unexpected save")),
@@ -1360,11 +1360,11 @@ class AccountAndUsageTests(unittest.TestCase):
             with (mock.patch.object(manager, "_unified_oauth_client", return_value=None),
                   mock.patch.object(manager, "_usage_post") as post,
                   self.assertRaises(manager.UsageError)):
-                manager._profile_usage("cli-manager", unified_expired)
+                manager._profile_usage("cli-app", unified_expired)
                 post.assert_not_called()
             for bad in ({}, {"cred": "bad!"}, self._bundle(access_token="bad\nheader", refresh_token=None)):
                 with mock.patch.object(manager, "_usage_post") as post, self.assertRaises(manager.UsageError):
-                    manager._profile_usage("cli-manager", bad)
+                    manager._profile_usage("cli-app", bad)
                     post.assert_not_called()
 
     def test_http_transport_and_secret_redaction(self):
@@ -1398,7 +1398,7 @@ class AccountAndUsageTests(unittest.TestCase):
               mock.patch.object(manager, "current_account", return_value=None),
               mock.patch.object(manager, "_profile_usage", return_value=manager._parse_usage(self._summary())),
               contextlib.redirect_stdout(out)):
-            self.assertEqual(manager.acct_usage("cli-manager", None), 0)
+            self.assertEqual(manager.acct_usage("cli-app", None), 0)
         self.assertIn("75.0%", out.getvalue())
         for secret in ("fixture-access", "fixture-refresh"):
             self.assertNotIn(secret, out.getvalue())
@@ -1410,7 +1410,7 @@ class AccountAndUsageTests(unittest.TestCase):
         def slow_fetch():
             started.set()
             release.wait(2)
-            return {"cli-manager": {"nikita": {"groups": [], "error": None, "checked_at": 1}}, "_errors": []}
+            return {"cli-app": {"nikita": {"groups": [], "error": None, "checked_at": 1}}, "_errors": []}
 
         loader = manager._QuotaLoader(slow_fetch)
         self.assertTrue(loader.start("Loading account quotas…"))
@@ -1437,7 +1437,7 @@ class AccountAndUsageTests(unittest.TestCase):
 
         # Interactive menu opens immediately while startup quotas are still in flight.
         q_started, q_release = threading.Event(), threading.Event()
-        loaded_usage = {"cli-manager": {"nikita": {"groups": [], "error": None, "checked_at": 1}}, "_errors": []}
+        loaded_usage = {"cli-app": {"nikita": {"groups": [], "error": None, "checked_at": 1}}, "_errors": []}
         def gated_usage():
             q_started.set()
             q_release.wait(2)
@@ -1461,7 +1461,7 @@ class AccountAndUsageTests(unittest.TestCase):
                 if not on_poll():
                     break
                 threading.Event().wait(0.01)
-            self.assertEqual(rendered_usage, [loaded_usage["cli-manager"]])
+            self.assertEqual(rendered_usage, [loaded_usage["cli-app"]])
             return "quit"
 
         with (mock.patch.dict(sys.modules, {

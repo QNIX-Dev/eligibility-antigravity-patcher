@@ -35,7 +35,7 @@
 
 `agy-manager` combines essential tools for a seamless development experience in the Antigravity ecosystem:
 
-- 🔓 **Location Restriction Bypass:** Disable local availability blockers ("not available in your location") across all core components (CLI, Manager, IDE, and the IDE extension).
+- 🔓 **Location Restriction Bypass:** Disable local availability blockers ("not available in your location") across all core components (CLI, App, IDE, and the IDE extension).
 - 👥 **Account Profiles & Live Quota Monitoring:** Safely store and switch profiles offline (Windows), run isolated desktop app profiles concurrently (macOS), plus monitor real-time model quotas (5-hour and weekly windows for Gemini, Claude, and GPT).
 - 🎨 **Interactive TUI Dashboard:** Convenient terminal interface built with `rich` and `questionary` for managing patches and profiles, featuring an automatic live quota summary table right on the home screen.
 - ⚡ **Zero-Dependency Core:** All scriptable CLI commands (patching, profile switching, and quota inspection) run purely on Python's standard library with no external dependencies required.
@@ -82,7 +82,7 @@ Runs purely on the Python Standard Library (no installation required). Ideal for
 | `python manager.py status` | Scan and display the patch status of all applications. |
 | `python manager.py patch` | Patch all detected applications. |
 | `python manager.py restore` | Revert all changes and restore original files. |
-| `python manager.py patch <cli\|manager\|ide\|extension>` | Patch only the specified applications. |
+| `python manager.py patch <cli\|app\|ide\|extension>` | Patch only the specified applications. |
 | `python manager.py accounts <scope> <action> [options]` | Manage account profiles (Windows & macOS) and inspect quotas (details below). |
 
 > [!TIP]
@@ -121,12 +121,12 @@ The patcher neutralizes local eligibility checks and directs each client into it
 | Target | Application | Patch Vector | Detection Marker |
 | :---: | :--- | :--- | :--- |
 | **`cli`** | **Antigravity CLI** (`agy` / `agy.exe`) | Binary-patches `agy` / `agy.exe` to neutralize the local `hasValidAuth` gate and select the `eligible` path. | `agy` / `agy.exe` |
-| **`manager`** | **Antigravity Manager** (Electron) | Binary-patches the Go backend `language_server` / `language_server.exe` to neutralize the `hasValidAuth` gate and select the success path. | `resources/bin/language_server` / `resources/bin/language_server.exe` |
+| **`app`** | **Antigravity App** (Electron) | Binary-patches the Go backend `language_server` / `language_server.exe` to neutralize the `hasValidAuth` gate and select the success path. | `resources/bin/language_server` / `resources/bin/language_server.exe` |
 | **`ide`** | **Antigravity IDE** (VS Code) | Patches the minified `main.js` to neutralize the local auth gate and select the shortened authentication path. | `resources/app/out/main.js` |
 | **`extension`** | **Antigravity Extension** (Extension) | Binary-patches the extension's Go backend `agy` (`--hub`) to neutralize the `hasValidAuth` gate and select the success path. | `.gemini/bin/agy` / `.gemini/bin/agy.exe` |
 
 > [!NOTE]
-> **Platform Support:** The `cli`, `manager`, `ide`, and `extension` patches support Windows, Linux, and macOS. The `cli` patch carries separate x64 and arm64 machine-code signatures and automatically selects the one matching the executable architecture. The `manager` patch follows the same model: its x64 signature targets Windows x64, Linux x64, and Intel macOS, while its dedicated arm64 signature targets Windows ARM64, Linux arm64, and Apple Silicon macOS. The Manager signatures are verified against 2.40.0 builds for Windows, Linux, and macOS on both architectures; selection follows the backend's architecture rather than the operating system's. The `ide` patch modifies JavaScript and therefore uses one architecture-independent signature across all platforms. The `extension` patch reuses the verified Manager x64 and ARM64 gates, confirmed against the agy 1.5.30 backend (Windows x64 and macOS ARM64). Extension startup and native macOS signing still require verification.
+> **Platform Support:** The `cli`, `app`, `ide`, and `extension` patches support Windows, Linux, and macOS. The `cli` patch carries separate x64 and arm64 machine-code signatures and automatically selects the one matching the executable architecture. The `app` patch follows the same model: its x64 signature targets Windows x64, Linux x64, and Intel macOS, while its dedicated arm64 signature targets Windows ARM64, Linux arm64, and Apple Silicon macOS. The App signatures are verified against 2.40.0 builds for Windows, Linux, and macOS on both architectures; selection follows the backend's architecture rather than the operating system's. The `ide` patch modifies JavaScript and therefore uses one architecture-independent signature across all platforms. The `extension` patch reuses the verified App x64 and ARM64 gates, confirmed against the agy 1.5.30 backend (Windows x64 and macOS ARM64). Extension startup and native macOS signing still require verification.
 >
 > On Linux, autodetection scans standard installation prefixes (such as `/opt`, `/usr/share`, `/usr/lib`, `~/.local/share`, `~/.local/bin`, and the launcher directories of `antigravity` and `antigravity-ide` in `PATH`). On macOS, it scans `.app` bundles under `/Applications` and `~/Applications` (the binaries live inside `Contents/Resources/`); after patching, signatures are refreshed from the inside out and the shared bundle is signed only after all selected targets. For `extension`, autodetection scans `~/.gemini/bin/`, ignoring `PATH`. For non-standard locations, specify the executable paths manually via command line options (e.g., `--path-cli` or `--path-extension`). Ensure the applications are closed before patching to prevent file locking issues. Account management and quota tracking (`accounts`) support Windows login snapshots; macOS supports isolated desktop profiles.
 
@@ -147,10 +147,10 @@ Enables seamless multi-account workflows without browser-based re-authentication
 On **Apple Silicon (Antigravity 2.19.1)**, you can run multiple application windows with different Google accounts simultaneously. Each profile gets a dedicated, locally signed app copy (`~650 MB`) with isolated window state, settings, history, and a private credential file under `~/.gemini/agy-profile-<hash>`.
 
 ```bash
-python manager.py accounts manager create work     # Create a new isolated profile
-python manager.py accounts manager open work       # Launch profile window (sign into your account)
-python manager.py accounts manager list            # List existing profiles
-python manager.py accounts manager repair work     # Update profile to the latest isolation format
+python manager.py accounts app create work     # Create a new isolated profile
+python manager.py accounts app open work       # Launch profile window (sign into your account)
+python manager.py accounts app list            # List existing profiles
+python manager.py accounts app repair work     # Update profile to the latest isolation format
 ```
 
 > [!TIP]
@@ -160,7 +160,7 @@ python manager.py accounts manager repair work     # Update profile to the lates
 
 ### Windows Management Scopes
 Sessions are isolated into two independent scopes:
-1. **CLI + Manager + Extension** (share a common credential stored in Windows Credential Manager).
+1. **CLI + App + Extension** (share a common credential stored in Windows Credential Manager).
 2. **IDE** (uses its own authorization keys in the SQLite database `state.vscdb` inside VS Code).
 
 This separation avoids database locking conflicts, lets you query quotas, and switch accounts for different tools independently.
@@ -177,27 +177,27 @@ The interactive TUI runs via `python manager.py` (or `python manager.py menu`) i
 1. **Startup Quota Summary (Windows):** Automatically queries quotas for all saved profiles and active logins, displaying summary tables directly on the dashboard.
 2. **Refresh Quotas (Windows):** The **Refresh quotas** option in the main menu updates quota data across both scopes on demand. On macOS and Linux, this option is hidden and the dashboard explains that quota monitoring is available on Windows only.
 3. **Account Management (Manage accounts):**
-   - **Windows:** choose scope (**CLI + Manager + Extension** or **IDE**) to view quota tables and perform actions (**Check usage / quota**, **Save current login as…**, **Switch to…**, **Rename…**, **Sign out locally**, **Remove…**).
+   - **Windows:** choose scope (**CLI + App + Extension** or **IDE**) to view quota tables and perform actions (**Check usage / quota**, **Save current login as…**, **Switch to…**, **Rename…**, **Sign out locally**, **Remove…**).
    - **macOS:** list, create, launch, and repair (`repair`) isolated desktop profiles.
 
 ### Usage via the Command Line (CLI)
 
-- **macOS (desktop profiles):** `python manager.py accounts manager <create|open|list|repair> [name]`
-- **Windows (sessions & quotas):** `python manager.py accounts <cli-manager|ide> <action> [options]`
+- **macOS (desktop profiles):** `python manager.py accounts app <create|open|list|repair> [name]`
+- **Windows (sessions & quotas):** `python manager.py accounts <cli-app|ide> <action> [options]`
 
 > [!NOTE]
-> The `cli-manager` scope encompasses CLI, Manager, and Extension, which share the same login credential.
+> The `cli-app` scope encompasses CLI, App, and Extension, which share the same login credential.
 
 | Action (Windows) | Example Command | Description |
 | :--- | :--- | :--- |
-| `usage [name]` | `python manager.py accounts cli-manager usage` | Detailed quota breakdown (percentages, reset timers) for all profiles or a specific profile. |
-| `list` (or `ls`) | `python manager.py accounts cli-manager list` | List saved profiles for the chosen scope with an active indicator (`●`). |
-| `save <name>` | `python manager.py accounts cli-manager save work` | Save the current active session under the specified name. |
-| `use <name>` (or `switch`) | `python manager.py accounts cli-manager use personal` | Switch to a saved profile. |
-| `logout` | `python manager.py accounts cli-manager logout` | Sign out locally (to sign into another account). |
-| `rename <old> <new>` | `python manager.py accounts cli-manager rename work personal` | Rename a saved profile. |
-| `rm <name>` | `python manager.py accounts cli-manager rm work` | Remove a saved profile. |
-| `current` (or `who`) | `python manager.py accounts cli-manager current` | Print the name of the current active profile. |
+| `usage [name]` | `python manager.py accounts cli-app usage` | Detailed quota breakdown (percentages, reset timers) for all profiles or a specific profile. |
+| `list` (or `ls`) | `python manager.py accounts cli-app list` | List saved profiles for the chosen scope with an active indicator (`●`). |
+| `save <name>` | `python manager.py accounts cli-app save work` | Save the current active session under the specified name. |
+| `use <name>` (or `switch`) | `python manager.py accounts cli-app use personal` | Switch to a saved profile. |
+| `logout` | `python manager.py accounts cli-app logout` | Sign out locally (to sign into another account). |
+| `rename <old> <new>` | `python manager.py accounts cli-app rename work personal` | Rename a saved profile. |
+| `rm <name>` | `python manager.py accounts cli-app rm work` | Remove a saved profile. |
+| `current` (or `who`) | `python manager.py accounts cli-app current` | Print the name of the current active profile. |
 
 ---
 
@@ -215,14 +215,14 @@ At startup, the CLI reads the `hasValidAuth` field (the byte at offset `+8`) of 
 </details>
 
 <details>
-<summary>📦 <b>Manager Patch (`language_server.exe` Go Backend)</b></summary>
+<summary>📦 <b>App Patch (`language_server.exe` Go Backend)</b></summary>
 
-The Electron Manager communicates with a local Go backend `language_server.exe` via connect-rpc. The `hasValidAuth` verdict (the byte at offset `+8` of the AuthResult) is decided in a single root location — the `authclient.(*PersonalAuthValidator).Validate` function.
+The Electron Antigravity App communicates with a local Go backend `language_server.exe` via connect-rpc. The `hasValidAuth` verdict (the byte at offset `+8` of the AuthResult) is decided in a single root location — the `authclient.(*PersonalAuthValidator).Validate` function.
 
-1. **x64 builds:** The patcher locates `authclient.(*PersonalAuthValidator).Validate` via `gopclntab` and finds the unique gate inside it: `cmp byte ptr [reg+8],0` → `je` (skips the success path) → `mov tmp,[rsp+disp]` → `mov [reg+0x60],tmp`. Matching is resilient to register allocation and stack displacements (`disp8`/`disp32`). Verified against Manager 2.40.0 (Windows, Linux, and macOS x64) and agy 1.5.30 for Windows, Linux (glibc and musl), and macOS x64.
+1. **x64 builds:** The patcher locates `authclient.(*PersonalAuthValidator).Validate` via `gopclntab` and finds the unique gate inside it: `cmp byte ptr [reg+8],0` → `je` (skips the success path) → `mov tmp,[rsp+disp]` → `mov [reg+0x60],tmp`. Matching is resilient to register allocation and stack displacements (`disp8`/`disp32`). Verified against App 2.40.0 (Windows, Linux, and macOS x64) and agy 1.5.30 for Windows, Linux (glibc and musl), and macOS x64.
 2. The check and jump are overwritten with `mov byte ptr [reg+8],1` + `NOP`: the flag is forced to `true` and the conditional jump is removed, so execution continues along the success path.
 3. This validator's result is returned by `GetAuthStatus` and used by the login routine, so both locations receive the same forced-success verdict during initial login and subsequent restarts.
-4. **arm64 builds** (Windows ARM64, Linux arm64, and Apple Silicon macOS) locate the same gate inside `authclient.(*PersonalAuthValidator).Validate` via `gopclntab`: `ldrb wF,[xB,#8]` → `tbz wF,#0,skip` → `ldp/ldr [sp,#imm]` → `stp/str [xB,#0x60]`. The patch rewrites `ldrb;tbz` into `mov wF,#1 ; strb wF,[xB,#8]` for the compiler-allocated registers, independent of stack frame offsets. Verified against Manager 2.40.0 (Windows, Linux, and macOS ARM64) and agy 1.5.30 (Windows, Linux glibc/musl, macOS ARM64); `MultiGate` automatically selects the x64 or arm64 scanner.
+4. **arm64 builds** (Windows ARM64, Linux arm64, and Apple Silicon macOS) locate the same gate inside `authclient.(*PersonalAuthValidator).Validate` via `gopclntab`: `ldrb wF,[xB,#8]` → `tbz wF,#0,skip` → `ldp/ldr [sp,#imm]` → `stp/str [xB,#0x60]`. The patch rewrites `ldrb;tbz` into `mov wF,#1 ; strb wF,[xB,#8]` for the compiler-allocated registers, independent of stack frame offsets. Verified against App 2.40.0 (Windows, Linux, and macOS ARM64) and agy 1.5.30 (Windows, Linux glibc/musl, macOS ARM64); `MultiGate` automatically selects the x64 or arm64 scanner.
 5. **Profile credential isolation (macOS ARM64):** Matches the fallback token constructor in backend 2.19.1: `adrp/add x3` → `mov x4,#29` → `stp x3,x4` → `filepath.Join`. The target address is resolved via Mach-O segments, the original literal is validated and replaced with the 28-byte profile filename, and the length instruction is changed to `mov x4,#28`. Duplicate or unsupported signatures safely abort before modification.
 </details>
 
@@ -231,10 +231,10 @@ The Electron Manager communicates with a local Go backend `language_server.exe` 
 
 The Google Antigravity extension runs the downloaded `agy` binary with `--hub` and serves its UI from a local HTTP server. The web UI invokes the `Login` and `GetAuthStatus` connect-rpc endpoints, verifies `authResult.hasValidAuth`, and displays an eligibility failure screen if the account is marked ineligible.
 
-1. **x64 builds:** The target reuses the Manager `gopclntab` scanner for `authclient.(*PersonalAuthValidator).Validate`: `cmp byte ptr [reg+8],0` → `je` → `mov tmp,[rsp+disp]` → `mov [reg+0x60],tmp` (independent of register allocation and stack displacement). Verified against agy 1.5.30 backends for Windows, Linux (glibc and musl), and macOS x64.
+1. **x64 builds:** The target reuses the App `gopclntab` scanner for `authclient.(*PersonalAuthValidator).Validate`: `cmp byte ptr [reg+8],0` → `je` → `mov tmp,[rsp+disp]` → `mov [reg+0x60],tmp` (independent of register allocation and stack displacement). Verified against agy 1.5.30 backends for Windows, Linux (glibc and musl), and macOS x64.
 2. The comparison and jump are overwritten with `mov byte ptr [reg+8],1` + `NOP`: the validity flag is forced to `true` and execution proceeds down the success path.
 3. As a result, both `Login` and `GetAuthStatus` deliver a forced-success verdict directly to the hub UI, independent of the standard CLI's terminal gate.
-4. **ARM64 builds:** The target reuses the Manager `gopclntab` scanner for AArch64: `ldrb wF,[xB,#8]` → `tbz wF,#0,skip` → `ldp/ldr [sp,#imm]` → `stp/str [xB,#0x60]`. Replacing `ldrb;tbz` with `mov wF,#1 ; strb wF,[xB,#8]` sets the flag and continues along the success path regardless of register allocation or stack offset. Temporary copies of all official agy 1.5.30 ARM64 builds (Windows, Linux glibc/musl, macOS ARM64) passed unique match checks, patch/status/restore, pristine-backup checks, and combined CLI/Extension patching; restored SHA-256 matches the original. These checks ran on Windows; extension startup and native macOS signing have not yet been verified.
+4. **ARM64 builds:** The target reuses the App `gopclntab` scanner for AArch64: `ldrb wF,[xB,#8]` → `tbz wF,#0,skip` → `ldp/ldr [sp,#imm]` → `stp/str [xB,#0x60]`. Replacing `ldrb;tbz` with `mov wF,#1 ; strb wF,[xB,#8]` sets the flag and continues along the success path regardless of register allocation or stack offset. Temporary copies of all official agy 1.5.30 ARM64 builds (Windows, Linux glibc/musl, macOS ARM64) passed unique match checks, patch/status/restore, pristine-backup checks, and combined CLI/Extension patching; restored SHA-256 matches the original. These checks ran on Windows; extension startup and native macOS signing have not yet been verified.
 </details>
 
 <details>
@@ -251,11 +251,11 @@ The Google Antigravity extension runs the downloaded `agy` binary with `--hub` a
 
 Profile switching is fully offline and does not call standard logout endpoints (which would revoke tokens on the server).
 
-1. **Storage Separation:** CLI + Manager + Extension tokens reside in Windows Credential Manager under `gemini:antigravity` or `gemini:antigravity-unified` (tracked via Antigravity 2.41+'s `~/.gemini/antigravity-unified-session` slot marker). IDE tokens are read from the VS Code global SQLite DB `state.vscdb` (under `antigravityUnifiedStateSync.*` keys).
-2. **Secure Persistence:** On `save`, active credentials are read, encoded, and saved back to Windows Credential Manager under unique prefixed names: `agy-manager:account:cli-manager:<name>` or `agy-manager:account:ide:<name>`.
+1. **Storage Separation:** CLI + App + Extension tokens reside in Windows Credential Manager under `gemini:antigravity` or `gemini:antigravity-unified` (tracked via Antigravity 2.41+'s `~/.gemini/antigravity-unified-session` slot marker). IDE tokens are read from the VS Code global SQLite DB `state.vscdb` (under `antigravityUnifiedStateSync.*` keys).
+2. **Secure Persistence:** On `save`, active credentials are read, encoded, and saved back to Windows Credential Manager under unique prefixed names: `agy-manager:account:cli-app:<name>` or `agy-manager:account:ide:<name>`.
 3. **Blob Size Limit Bypass:** generic credentials in Credential Manager are limited to 2560 bytes, but the IDE's JSON state can exceed 8 KB. IDE profiles are automatically sharded into 2000-byte pieces and stored as indexed entries (`.../<index>`).
 4. **Syncing and Lock Prevention:** Before writing a new profile, the active session is automatically synced to preserve any rotated session keys.
-5. **Live Quotas:** The client request and response schema were verified in Windows x64 CLI 1.5.28 and Manager 2.39.0. The patcher queries Google's `daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary` endpoint with the `aidev_client` User-Agent header using only the standard library, refreshing an expired OAuth token in memory when needed. Saved IDE credits/status snapshots are not used as live quota data. This internal API can change; unsupported responses are reported without inventing quota values.
+5. **Live Quotas:** The client request and response schema were verified in Windows x64 CLI 1.5.28 and App 2.39.0. The patcher queries Google's `daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary` endpoint with the `aidev_client` User-Agent header using only the standard library, refreshing an expired OAuth token in memory when needed. Saved IDE credits/status snapshots are not used as live quota data. This internal API can change; unsupported responses are reported without inventing quota values.
 6. **macOS Profile Isolation:** Each profile gets a dedicated app copy with private user data and a unique token file (`~/.gemini/agy-profile-<hash>`). Helper executables receive the required entitlements and local ad-hoc signatures.
 </details>
 
@@ -276,7 +276,7 @@ The patcher fully automates the signing pipeline and entitlement management requ
 
 - **Version Compatibility:** The patcher is only guaranteed to work on the **latest** versions of the applications. It relies on binary signatures tied to specific builds, so on older versions it may fail to locate the required instructions and simply do nothing — the status will show as `unknown` and no file is modified (a safe no-op). Update the app to the latest version if this happens.
 - **Updates Overwrite Patches:** Updating any of the applications will overwrite the modified binaries. Re-apply the changes by running `python manager.py patch` again.
-- **File Locks & Running Processes:** Make sure all target applications in the corresponding scope (CLI, Manager, IDE, or the editor with the extension) are completely closed before patching or switching profiles. Otherwise, the OS will block file writes, or the active process may overwrite the restored database credentials from its in-memory cache.
+- **File Locks & Running Processes:** Make sure all target applications in the corresponding scope (CLI, App, IDE, or the editor with the extension) are completely closed before patching or switching profiles. Otherwise, the OS will block file writes, or the active process may overwrite the restored database credentials from its in-memory cache.
 - **Token Security:** Credentials and profiles are stored in Windows Credential Manager and the local SQLite database. Quota checks send access tokens only to Google's quota service and refresh tokens only to Google's OAuth service over HTTPS. Tokens and raw service responses are never printed, redirects are refused, and refreshed credentials are not written back to the saved or active login. No credentials are sent to third-party services.
 - **Terms of Service:** Modifying proprietary client-side binaries might violate the applications' Terms of Service (ToS). This project is intended solely for educational purposes—use it at your own risk.
 

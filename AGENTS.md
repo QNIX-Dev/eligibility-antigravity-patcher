@@ -40,7 +40,7 @@ transaction coverage.
 
 ## Signature style
 
-- Go binary eligibility gates (`CLI_GATE`, `MANAGER_GATE`, `EXTENSION_GATE`) use `GoGate` scoped to exact Go functions resolved via `gopclntab` (`_GoPclntab`) inside executable PE, ELF, or Mach-O ranges.
+- Go binary eligibility gates (`CLI_GATE`, `APP_GATE`, `EXTENSION_GATE`) use `GoGate` scoped to exact Go functions resolved via `gopclntab` (`_GoPclntab`) inside executable PE, ELF, or Mach-O ranges.
 - Keep `GoGate` scanners semantic and register/stack-offset resilient (e.g., verify branch targets and exact `call`/`bl` target symbols, compute patch bytes for the matched registers, and enforce strict uniqueness inside the target function).
 - For static `Gate` declarations (such as `DESKTOP_TOKEN_GATE_ARM64`), write every original and patched signature directly inside its `Gate` as an inline raw-bytes regular expression (`rb"..."`).
 - Do not build static `Gate` signatures from named regex fragments, module-level signature variables, f-strings, joins, or concatenated helper constants.
