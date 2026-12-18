@@ -237,7 +237,7 @@ def _minimal_go_macho(funcs, code, cputype=0x0100000C):
 
 
 def _go_cli_fixture(arch="x64"):
-    """Keep CLI 1.5.32 branch distances and redirect calls to a local stub."""
+    """Keep CLI 1.5.32 x64 and 1.6.0 arm64 branch distances, redirecting calls to a local stub."""
     inelig = b"\xc3" * 16 if arch == "x64" else b"\xc0\x03\x5f\xd6" * 4
     if arch == "x64":
         # Linux x64 at 0xd4510ab. Both je and jne target gate start + 0x1d9.
@@ -250,7 +250,7 @@ def _go_cli_fixture(arch="x64"):
         gate_rel = 9
         expected_fix = b"\x48\x85\xc9\x90"
     else:
-        # macOS ARM64 at 0x33b2b1c. cbz/tbnz target +0x178 and cbnz targets +0x308.
+        # macOS ARM64 at 0x34fa0c4 (agy 1.6.0). cbz/tbnz target +0x178 and cbnz targets +0x308.
         ret = b"\xc0\x03\x5f\xd6"
         bl_ins = 0x94000000 | (((0 - (0x20 + 16)) // 4) & 0x03FFFFFF)
         fn_code = (
