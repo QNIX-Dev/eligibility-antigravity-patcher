@@ -1,14 +1,20 @@
 import base64
 import contextlib
 import errno
+import hashlib
 import io
 import json
 import os
 import plistlib
 import sqlite3
+import stat
 import struct
 import tempfile
+import time
 import unittest
+import urllib.error
+import urllib.parse
+import urllib.request
 from unittest import mock
 
 import manager
@@ -1181,6 +1187,40 @@ class AccountAndUsageTests(unittest.TestCase):
                 {"bucketId": "3-w", "window": "weekly", "remainingFraction": 1, "resetTime": "2026-10-12T10:54:57Z"},
                 {"bucketId": "3-5", "window": "5h", "remainingFraction": 0, "resetTime": "2026-10-05T15:54:57Z"}]}]}
 
+    @staticmethod
+    def _login_callback(result):
+        class FakeCallback:
+            redirect_uri = "http://127.0.0.1:41769/auth/callback"
+
+            def __init__(self, port, state):
+                type(self).state = state
+
+            def start(self):
+                pass
+
+            def wait(self, timeout, cancel=None):
+                if cancel is not None and cancel.is_set():
+                    return None, None
+                return result
+
+            def close(self):
+                pass
+
+        return FakeCallback
+
+    @staticmethod
+    def _login_post(grant):
+        def fake_post(url, data, token=None):
+            form = urllib.parse.parse_qs(data.decode())
+            if ((form["grant_type"], form["code"], form["client_id"]) != (["authorization_code"], ["4/fixture-code"], [manager._USAGE_OAUTH_ID])
+                    or "code_verifier" not in form):
+                raise AssertionError("unexpected token request")
+            if isinstance(grant, Exception):
+                raise grant
+            return grant
+
+        return fake_post
+
     def test_account_reads_and_ide_refresh_token(self):
         bundles = {"first": self._bundle(refresh_token="one"), "second": self._bundle(refresh_token="two")}
         live = json.dumps({"token": {"refresh_token": "one"}}).encode()
@@ -1289,6 +1329,291 @@ class AccountAndUsageTests(unittest.TestCase):
                 self.assertEqual(manager.acct_logout("cli-app"), 0)
                 self.assertEqual(store, {})
                 self.assertFalse(os.path.exists(flag))
+
+    def test_login_url_callback_and_paste(self):
+        verifier, challenge = manager._login_pkce()
+        self.assertEqual(challenge, base64.urlsafe_b64encode(
+            hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode())
+        url = manager._login_auth_url("http://127.0.0.1:41769/auth/callback", "state-123", challenge)
+        query = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(url).query))
+        self.assertEqual(url.split("?")[0], "https://accounts.google.com/o/oauth2/v2/auth")
+        self.assertEqual(query["scope"].split(" "), list(manager._LOGIN_SCOPES))
+        self.assertEqual([query[name] for name in ("client_id", "redirect_uri", "response_type", "access_type",
+                                                   "prompt", "state", "code_challenge", "code_challenge_method")],
+                         [manager._USAGE_OAUTH_ID, "http://127.0.0.1:41769/auth/callback", "code", "offline",
+                          "consent", "state-123", challenge, "S256"])
+        self.assertIn(manager._USAGE_AICODE_SCOPE, manager._LOGIN_SCOPES)
+
+        # A real loopback round trip: other paths and a wrong state are ignored.
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+        def get(base, suffix):
+            try:
+                with opener.open(base + suffix, timeout=5) as response:
+                    return response.status, response.read(), response.headers
+            except urllib.error.HTTPError as exc:
+                return exc.code, exc.read(), exc.headers
+
+        for reply, expected in (("error=access_denied", (None, "access_denied")),
+                                ("code=4%2Ffixture-code", ("4/fixture-code", None))):
+            with self.subTest(reply=reply):
+                callback = manager._LoginCallback(0, "state-123")
+                callback.start()
+                try:
+                    base = callback.redirect_uri.rsplit(manager._LOGIN_CALLBACK_PATH, 1)[0]
+                    self.assertEqual(get(base, "/favicon.ico")[0], 404)
+                    self.assertEqual(get(base, manager._LOGIN_CALLBACK_PATH + "?state=other&code=stolen")[0], 400)
+                    self.assertEqual(get(base, manager._LOGIN_CALLBACK_PATH + "?state=state-123")[0], 400)
+                    self.assertEqual(callback.wait(0.05), (None, None))
+                    status, body, headers = get(base, manager._LOGIN_CALLBACK_PATH + "?state=state-123&" + reply)
+                    self.assertEqual(status, 200)
+                    self.assertEqual(headers.get("Cache-Control"), "no-store")
+                    self.assertEqual(b"Signed in. " in body, expected[0] is not None)
+                    self.assertEqual(callback.wait(1), expected)
+                finally:
+                    callback.close()
+
+        import threading
+
+        cancel = threading.Event()
+        callback = manager._LoginCallback(0, "state-cancel")
+        callback.start()
+        try:
+            timer = threading.Timer(0.05, cancel.set)
+            timer.start()
+            started = time.monotonic()
+            self.assertEqual(callback.wait(5, cancel=cancel), (None, None))
+            self.assertLess(time.monotonic() - started, 1.0)
+            timer.join()
+        finally:
+            callback.close()
+
+        pasted = "http://127.0.0.1:41769/auth/callback?state=state-123&code=4%2Ffixture-code"
+        self.assertEqual(manager._login_paste('"' + pasted + '"', "state-123"), ("4/fixture-code", None))
+        self.assertEqual(manager._login_paste("/auth/callback?code=4%2Ffixture-code&state=state-123", "state-123"),
+                         ("4/fixture-code", None))
+        self.assertEqual(manager._login_paste("state=state-123&code=4%2Ffixture-code", "state-123"),
+                         ("4/fixture-code", None))
+        self.assertEqual(
+            manager._login_paste("state=state-123&error=access_denied&code=ignored", "state-123"),
+            (None, "access_denied"),
+        )
+        self.assertEqual(manager._login_paste("4/fixture-code", "state-123"), ("4/fixture-code", None))
+        self.assertEqual(manager._login_paste("http://127.0.0.1:41769/auth/callback", "state-123"), (None, None))
+        self.assertEqual(manager._login_paste("/auth/callback", "state-123"), (None, None))
+        self.assertEqual(manager._login_paste(pasted, "other-state"), (None, "state_mismatch"))
+        self.assertEqual(manager._login_paste("", "state-123"), (None, None))
+
+    def test_login_stores_classic_credential(self):
+        grant = {"access_token": "fixture-access-new", "refresh_token": "fixture-refresh-new",
+                 "scope": " ".join(manager._LOGIN_SCOPES),
+                 "id_token": self._jwt({"email": "Someone@Example.com", "email_verified": True})}
+        pasted = "http://127.0.0.1:41769/auth/callback?state={state}&code=4%2Ffixture-code"
+        cases = (  # name, replacement, exit code, live logins left untouched
+            ("signed in", {}, 0, False),
+            ("headless paste", {"callback": (None, None), "paste": pasted, "browser": False}, 0, False),
+            ("headless cancelled", {"callback": (None, None), "paste": "", "browser": False,
+                                    "expect_text": "login cancelled"}, 1, True),
+            ("headless invalid paste", {"callback": (None, None), "paste": "http://127.0.0.1:41769/auth/callback",
+                                        "browser": False}, 1, True),
+            ("access denied", {"callback": (None, "access_denied")}, 1, True),
+            ("no callback", {"callback": (None, None)}, 1, True),
+            ("exchange rejected", {"grant": manager._UsageHTTPError(400)}, 1, True),
+            ("no refresh token", {"grant": {"access_token": "fixture-access-new"}}, 1, True),
+            ("missing aicode scope", {"grant": {**grant, "scope": "openid email"}}, 1, True),
+            ("apps busy", {"busy": ["App"]}, 1, True),
+            ("busy before write", {"busy_seq": [[], ["App"]]}, 1, True),
+        )
+        for case, replacement, expected, untouched in cases:
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                flag = os.path.join(tmp, "antigravity-unified-session")
+                store = {manager.CRED_UNIFIED_TARGET: (b"unified", manager.CRED_UNIFIED_USER)}
+
+                def fake_read(target):
+                    entry = store.get(target)
+                    return entry[0] if entry else None
+
+                def fake_write(target, blob, user):
+                    store[target] = (blob, user)
+
+                def fake_delete(target):
+                    return store.pop(target, None) is not None
+
+                def fake_input(prompt):
+                    if "paste" not in replacement:
+                        raise EOFError
+                    return replacement["paste"].format(state=fake_callback.state)
+
+                with open(flag, "wb"):
+                    pass
+                out = io.StringIO()
+                fake_callback = self._login_callback(replacement.get("callback", ("4/fixture-code", None)))
+                busy_patch = (
+                    mock.patch.object(manager, "_accounts_busy", side_effect=replacement["busy_seq"])
+                    if "busy_seq" in replacement
+                    else mock.patch.object(manager, "_accounts_busy", return_value=replacement.get("busy", []))
+                )
+                with (mock.patch.object(manager, "_login_storage", return_value="credman"),
+                      mock.patch.object(manager, "_unified_session_flag_path", return_value=flag),
+                      mock.patch.object(manager, "cred_read", side_effect=fake_read),
+                      mock.patch.object(manager, "cred_write", side_effect=fake_write),
+                      mock.patch.object(manager, "cred_delete", side_effect=fake_delete),
+                      busy_patch,
+                      mock.patch.object(manager, "current_account", return_value="personal"),
+                      mock.patch.object(manager, "_usage_live_bundle", return_value=self._bundle()),
+                      mock.patch.object(manager, "_sync_current_profile") as sync,
+                      mock.patch.object(manager, "_LoginCallback", fake_callback),
+                      mock.patch.object(manager, "_usage_post", self._login_post(replacement.get("grant", grant))),
+                      mock.patch("webbrowser.open", return_value=True) as browser,
+                      mock.patch("builtins.input", side_effect=fake_input),
+                      mock.patch.object(manager.sys, "stdin", mock.Mock(isatty=lambda: True)),
+                      contextlib.redirect_stdout(out)):
+                    self.assertEqual(
+                        manager.acct_login("cli-app", open_browser=replacement.get("browser", True)),
+                        expected,
+                    )
+                text = out.getvalue()
+                if "expect_text" in replacement:
+                    self.assertIn(replacement["expect_text"], text)
+                if untouched:
+                    self.assertEqual(store, {manager.CRED_UNIFIED_TARGET: (b"unified", manager.CRED_UNIFIED_USER)})
+                    self.assertTrue(os.path.exists(flag))
+                    sync.assert_not_called()
+                else:
+                    self.assertEqual(browser.call_count, 1 if replacement.get("browser", True) else 0)
+                    # Headless with a terminal asks for the paste at once instead of waiting.
+                    self.assertEqual("waiting up to" in text, replacement.get("browser", True))
+                    sync.assert_called_once_with("cli-app", "personal", "before login")
+                    self.assertEqual(list(store), [manager.CRED_TARGET])
+                    stored = json.loads(store[manager.CRED_TARGET][0])
+                    self.assertEqual((store[manager.CRED_TARGET][1], stored["auth_method"],
+                                      stored["id_token_email"], "unified" in stored),
+                                     (manager.CRED_USER, "consumer", "someone@example.com", False))
+                    expiry = manager._usage_timestamp(stored["token"].pop("expiry"))
+                    self.assertLess(time.time(), expiry)
+                    self.assertLessEqual(expiry, time.time() + 3600)
+                    self.assertEqual(stored["token"], {"access_token": "fixture-access-new", "token_type": "Bearer",
+                                                       "refresh_token": "fixture-refresh-new", "expires_in": 3599})
+                    self.assertFalse(os.path.exists(flag))
+                    self.assertIn("so***@example.com", text)
+                for secret in ("fixture-access-new", "fixture-refresh-new", "fixture-code"):
+                    self.assertNotIn(secret, text)
+
+        for bad_exp in (True, 0, -5, 10**12):
+            blob, _ = manager._login_credential({**grant, "expires_in": bad_exp})
+            self.assertEqual(json.loads(blob)["token"]["expires_in"], 3599)
+
+        with (mock.patch.object(manager.os, "name", "nt"),
+              mock.patch.object(manager, "_accounts_busy", return_value=[]),
+              mock.patch.object(manager, "_login_storage", return_value="credman"),
+              contextlib.redirect_stdout(io.StringIO())):
+            self.assertEqual(manager.acct_login("ide"), 2)
+            self.assertEqual(manager.acct_login("cli-app", port=70000), 2)
+            self.assertEqual(manager.acct_login("cli-app", timeout=0), 2)
+            self.assertEqual(manager.run_accounts(["ide", "login"]), 2)
+            self.assertEqual(manager.run_accounts(["cli-app", "login", "extra"]), 1)
+            self.assertEqual(manager.run_accounts(["cli-app", "bogus"]), 2)
+        for bad_argv in (
+            ["status", "--no-browser"],
+            ["accounts", "ide", "list", "--port", "41769"],
+            ["accounts", "cli-app", "login", "--port", "70000"],
+            ["accounts", "cli-app", "login", "--timeout", "0"],
+        ):
+            with self.subTest(bad_argv=bad_argv), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as ctx:
+                    manager.main(bad_argv)
+                self.assertEqual(ctx.exception.code, 2)
+        for plat, snippet in (("linux", "accounts cli-app login"), ("darwin", "accounts app")):
+            out = io.StringIO()
+            with (mock.patch.object(manager.os, "name", "posix"),
+                  mock.patch.object(manager.sys, "platform", plat),
+                  contextlib.redirect_stdout(out)):
+                self.assertEqual(manager.run_accounts(["cli-app", "current"]), 2)
+            self.assertIn(snippet, out.getvalue())
+
+        cancelled_calls: list[bool] = []
+        fake_question = mock.Mock()
+        session = manager._TuiAskSession(
+            mock.Mock(output=None), fake_question, {}, on_cancel=lambda: cancelled_calls.append(True)
+        )
+        session.loading["display"] = mock.Mock()
+        session._exit_or_run(mock.Mock(), exception=KeyboardInterrupt)
+        self.assertEqual(cancelled_calls, [True])
+        self.assertNotIn("cancelled", session.loading)
+
+    def test_login_writes_file_slot_on_linux(self):
+        grant = {"access_token": "fixture-access-new", "refresh_token": "fixture-refresh-new"}
+        with tempfile.TemporaryDirectory() as tmp:
+            home = os.path.join(tmp, "home")
+            paths = {"token": os.path.join(home, ".gemini", manager._LOGIN_TOKEN_FILE)}
+            paths["unified"], paths["flag"] = paths["token"] + "-unified", paths["token"] + "-unified-session"
+            with mock.patch.object(manager.os.path, "expanduser", return_value=home):
+                self.assertEqual(manager._login_paths(), paths)
+            os.makedirs(os.path.dirname(paths["token"]))
+            for name, path in paths.items():
+                _write(path, b"old " + name.encode())
+            # Write failure before replacement keeps existing files intact and removes temp file.
+            with (mock.patch.object(manager, "_login_paths", return_value=paths),
+                  mock.patch.object(manager.os, "fsync", side_effect=OSError("disk full"))):
+                with self.assertRaises(OSError):
+                    manager._login_store_file(b'{"token":{}}')
+            with open(paths["token"], "rb") as handle:
+                self.assertEqual(handle.read(), b"old token")
+            folder = os.path.dirname(paths["token"])
+            self.assertFalse(any(entry.endswith(".tmp") for entry in os.listdir(folder)))
+
+            out = io.StringIO()
+            with (mock.patch.object(manager.os, "name", "posix"),
+                  mock.patch.object(manager, "_login_storage", return_value="file"),
+                  mock.patch.object(manager, "_login_paths", return_value=paths),
+                  mock.patch.object(manager, "_unified_session_flag_path", return_value=os.path.join(tmp, "flag")),
+                  mock.patch.object(manager, "_accounts_busy", return_value=[]),
+                  mock.patch.object(manager, "_usage_live_bundle") as live,
+                  mock.patch.object(manager, "_LoginCallback", self._login_callback(("4/fixture-code", None))),
+                  mock.patch.object(manager, "_usage_post", self._login_post(grant)),
+                  mock.patch("webbrowser.open") as browser,
+                  contextlib.redirect_stdout(out)):
+                self.assertEqual(
+                    manager.run_accounts(["cli-app", "login"], login={"open_browser": False}), 0
+                )
+            browser.assert_not_called()
+            live.assert_not_called()
+            with open(paths["token"], "rb") as handle:
+                stored = json.load(handle)
+            self.assertEqual(stored["token"]["refresh_token"], "fixture-refresh-new")
+            self.assertNotIn("id_token_email", stored)
+            names = os.listdir(folder)
+            for name, path in paths.items():
+                backups = [entry for entry in names
+                           if entry.startswith(os.path.basename(path) + manager.BAK + "-")]
+                self.assertEqual(len(backups), 1, name)
+                with open(os.path.join(folder, backups[0]), "rb") as handle:
+                    self.assertEqual(handle.read(), b"old " + name.encode())
+            self.assertFalse(any(entry.endswith(".tmp") for entry in names))
+            if os.name != "nt":
+                self.assertEqual(stat.S_IMODE(os.stat(paths["token"]).st_mode), 0o600)
+            self.assertIn("saved to " + paths["token"], out.getvalue())
+            for secret in ("fixture-access-new", "fixture-refresh-new", "fixture-code"):
+                self.assertNotIn(secret, out.getvalue())
+
+            # Linux read-only system binary must not be misclassified as busy; running /proc match must be.
+            fake_bin = os.path.join(tmp, "language_server")
+            _write(fake_bin, b"bin")
+            with (mock.patch.object(manager.os, "name", "posix"),
+                  mock.patch.object(manager.sys, "platform", "linux"),
+                  mock.patch.object(manager.os, "listdir", return_value=["1", "42"]),
+                  mock.patch.object(manager.os, "readlink", side_effect=[PermissionError, "/usr/bin/other"])):
+                self.assertFalse(manager._is_binary_running(fake_bin))
+            with (mock.patch.object(manager.os, "name", "posix"),
+                  mock.patch.object(manager.sys, "platform", "linux"),
+                  mock.patch.object(manager.os, "listdir", return_value=["42"]),
+                  mock.patch.object(manager.os, "readlink", return_value=os.path.realpath(fake_bin))):
+                self.assertTrue(manager._is_binary_running(fake_bin))
+            with (mock.patch.object(manager.os, "name", "posix"),
+                  mock.patch.object(manager.sys, "platform", "linux"),
+                  mock.patch.object(manager.os, "listdir", side_effect=OSError("no proc")),
+                  mock.patch("builtins.open", side_effect=PermissionError(errno.EACCES, "denied"))):
+                self.assertFalse(manager._is_binary_running(fake_bin))
 
     def test_quota_schema_deduplication_and_platform_guard(self):
         for resp in (self._aicode_summary(), self._summary(), {"response": self._summary()}):
