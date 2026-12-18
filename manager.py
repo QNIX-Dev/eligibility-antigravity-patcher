@@ -2584,9 +2584,15 @@ def _accounts_busy(
     """Return apps that may cache or lock the active login."""
     busy: list[str] = []
     if target_type == "cli-app":
-        for target, label in (("app", "App"), ("cli", "CLI")):
+        checked: dict[str, bool] = {}
+        for target, label in (("app", "App"), ("cli", "CLI"), ("extension", "Extension")):
             path = resolve(target, (overrides or {}).get(target))
-            if path and _is_binary_running(path):
+            if not path:
+                continue
+            key = os.path.normcase(os.path.realpath(path))
+            if key not in checked:
+                checked[key] = _is_binary_running(path)
+            if checked[key]:
                 busy.append(label)
     elif target_type == "ide":
         db = _ide_state_db()
@@ -3901,8 +3907,10 @@ class _LoginCallback:
         self._server = Server(("127.0.0.1", port), Handler)
         self.redirect_uri = f"http://127.0.0.1:{self._server.server_port}{_LOGIN_CALLBACK_PATH}"
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._started = False
 
     def start(self) -> None:
+        self._started = True
         self._thread.start()
 
     def wait(self, timeout: float, cancel: Any = None) -> tuple[str | None, str | None]:
@@ -3920,7 +3928,8 @@ class _LoginCallback:
             return self._result
 
     def close(self) -> None:
-        self._server.shutdown()
+        if self._started:
+            self._server.shutdown()
         self._server.server_close()
 
 
@@ -3949,7 +3958,10 @@ def _login_paste(text: str, state: str) -> tuple[str | None, str | None]:
         return code, error
     if "://" in text or text.startswith("/") or any(ch.isspace() for ch in text):
         return None, None
-    return text, None
+    code = urllib.parse.unquote(text)
+    if not code or any(ch.isspace() for ch in code):
+        return None, None
+    return code, None
 
 
 def _login_exchange(code: str, redirect_uri: str, verifier: str) -> dict[str, Any]:
@@ -4103,20 +4115,20 @@ def acct_login(
         warn(f"could not listen on 127.0.0.1:{port or 'a free port'} ({detail})")
         return 1
     url = _login_auth_url(callback.redirect_uri, state, challenge)
-    info("opening the browser for Google sign-in; if it does not open, visit:" if open_browser
-         else "open this URL in a browser to sign in with Google:")
-    print(url)
-    if open_browser and not webbrowser.open(url):
-        info("no browser could be opened - open the URL above yourself")
     interactive = prompt and sys.stdin.isatty()
     # Headless: the browser may not reach this machine, so offer paste right away.
     headless = not open_browser and interactive
-    if not headless:
-        info(f"waiting up to {timeout}s for the sign-in callback on {callback.redirect_uri}...")
-    callback.start()
     cancelled = False
     invalid_paste = False
     try:
+        callback.start()
+        info("opening the browser for Google sign-in; if it does not open, visit:" if open_browser
+             else "open this URL in a browser to sign in with Google:")
+        print(url)
+        if open_browser and not webbrowser.open(url):
+            info("no browser could be opened - open the URL above yourself")
+        if not headless:
+            info(f"waiting up to {timeout}s for the sign-in callback on {callback.redirect_uri}...")
         code, error = callback.wait(0 if headless else timeout, cancel=cancel)
         if cancel is not None and cancel.is_set() and code is None and error is None:
             cancelled = True
@@ -4146,6 +4158,8 @@ def acct_login(
                 raw_paste = None
             if raw_paste is None:
                 code, error = callback.wait(0)
+                if headless and code is None and error is None:
+                    cancelled = True
             elif raw_paste.strip():
                 pasted = _login_paste(raw_paste, state)
                 if any(pasted):
@@ -5509,7 +5523,7 @@ def _accounts_menu(
             _tui_run(console, "Updating desktop profile…", run_desktop_accounts, args, overrides)
             _tui_ask(console, questionary.press_any_key_to_continue("Enter to continue…", style=qs))
     if os.name != "nt":
-        console.print("[yellow]Account management is Windows-only.[/]")
+        console.print("[yellow]Account management is Windows-only (except 'accounts cli-app login').[/]")
         _tui_ask(console, questionary.press_any_key_to_continue("Enter to continue…", style=qs))
         return False
     usage_by_target = {} if usage is None else usage

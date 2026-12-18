@@ -1188,7 +1188,7 @@ class AccountAndUsageTests(unittest.TestCase):
                 {"bucketId": "3-5", "window": "5h", "remainingFraction": 0, "resetTime": "2026-10-05T15:54:57Z"}]}]}
 
     @staticmethod
-    def _login_callback(result):
+    def _login_callback(result, events=None):
         class FakeCallback:
             redirect_uri = "http://127.0.0.1:41769/auth/callback"
 
@@ -1196,7 +1196,8 @@ class AccountAndUsageTests(unittest.TestCase):
                 type(self).state = state
 
             def start(self):
-                pass
+                if events is not None:
+                    events.append("start")
 
             def wait(self, timeout, cancel=None):
                 if cancel is not None and cancel.is_set():
@@ -1204,7 +1205,8 @@ class AccountAndUsageTests(unittest.TestCase):
                 return result
 
             def close(self):
-                pass
+                if events is not None:
+                    events.append("close")
 
         return FakeCallback
 
@@ -1352,7 +1354,8 @@ class AccountAndUsageTests(unittest.TestCase):
                 with opener.open(base + suffix, timeout=5) as response:
                     return response.status, response.read(), response.headers
             except urllib.error.HTTPError as exc:
-                return exc.code, exc.read(), exc.headers
+                with exc:
+                    return exc.code, exc.read(), exc.headers
 
         for reply, expected in (("error=access_denied", (None, "access_denied")),
                                 ("code=4%2Ffixture-code", ("4/fixture-code", None))):
@@ -1388,6 +1391,9 @@ class AccountAndUsageTests(unittest.TestCase):
         finally:
             callback.close()
 
+        # Closing a bound listener that was never started must not block.
+        manager._LoginCallback(0, "state-unused").close()
+
         pasted = "http://127.0.0.1:41769/auth/callback?state=state-123&code=4%2Ffixture-code"
         self.assertEqual(manager._login_paste('"' + pasted + '"', "state-123"), ("4/fixture-code", None))
         self.assertEqual(manager._login_paste("/auth/callback?code=4%2Ffixture-code&state=state-123", "state-123"),
@@ -1399,6 +1405,8 @@ class AccountAndUsageTests(unittest.TestCase):
             (None, "access_denied"),
         )
         self.assertEqual(manager._login_paste("4/fixture-code", "state-123"), ("4/fixture-code", None))
+        self.assertEqual(manager._login_paste("4%2Ffixture-code", "state-123"), ("4/fixture-code", None))
+        self.assertEqual(manager._login_paste("bad%20code", "state-123"), (None, None))
         self.assertEqual(manager._login_paste("http://127.0.0.1:41769/auth/callback", "state-123"), (None, None))
         self.assertEqual(manager._login_paste("/auth/callback", "state-123"), (None, None))
         self.assertEqual(manager._login_paste(pasted, "other-state"), (None, "state_mismatch"))
@@ -1414,6 +1422,9 @@ class AccountAndUsageTests(unittest.TestCase):
             ("headless paste", {"callback": (None, None), "paste": pasted, "browser": False}, 0, False),
             ("headless cancelled", {"callback": (None, None), "paste": "", "browser": False,
                                     "expect_text": "login cancelled"}, 1, True),
+            ("headless eof", {"callback": (None, None), "browser": False,
+                              "expect_text": "login cancelled"}, 1, True),
+            ("browser interrupt", {"browser_exc": KeyboardInterrupt, "expect_text": "login cancelled"}, 1, True),
             ("headless invalid paste", {"callback": (None, None), "paste": "http://127.0.0.1:41769/auth/callback",
                                         "browser": False}, 1, True),
             ("access denied", {"callback": (None, "access_denied")}, 1, True),
@@ -1447,7 +1458,17 @@ class AccountAndUsageTests(unittest.TestCase):
                 with open(flag, "wb"):
                     pass
                 out = io.StringIO()
-                fake_callback = self._login_callback(replacement.get("callback", ("4/fixture-code", None)))
+                events: list[str] = []
+                fake_callback = self._login_callback(
+                    replacement.get("callback", ("4/fixture-code", None)), events
+                )
+
+                def fake_open(_url):
+                    events.append("open")
+                    if "browser_exc" in replacement:
+                        raise replacement["browser_exc"]
+                    return True
+
                 busy_patch = (
                     mock.patch.object(manager, "_accounts_busy", side_effect=replacement["busy_seq"])
                     if "busy_seq" in replacement
@@ -1464,7 +1485,7 @@ class AccountAndUsageTests(unittest.TestCase):
                       mock.patch.object(manager, "_sync_current_profile") as sync,
                       mock.patch.object(manager, "_LoginCallback", fake_callback),
                       mock.patch.object(manager, "_usage_post", self._login_post(replacement.get("grant", grant))),
-                      mock.patch("webbrowser.open", return_value=True) as browser,
+                      mock.patch("webbrowser.open", side_effect=fake_open) as browser,
                       mock.patch("builtins.input", side_effect=fake_input),
                       mock.patch.object(manager.sys, "stdin", mock.Mock(isatty=lambda: True)),
                       contextlib.redirect_stdout(out)):
@@ -1472,6 +1493,11 @@ class AccountAndUsageTests(unittest.TestCase):
                         manager.acct_login("cli-app", open_browser=replacement.get("browser", True)),
                         expected,
                     )
+                if not replacement.get("busy"):
+                    self.assertEqual(events[0], "start")
+                    self.assertEqual(events[-1], "close")
+                    if replacement.get("browser", True):
+                        self.assertEqual(events, ["start", "open", "close"])
                 text = out.getvalue()
                 if "expect_text" in replacement:
                     self.assertIn(replacement["expect_text"], text)
