@@ -24,6 +24,7 @@
 - [✨ Features](#features)
 - [🚀 Quick Start](#quick-start)
 - [🔓 Location Restriction Bypass](#bypass)
+  - [⚡ New Unified Sign-In (Antigravity 2.40+ / CLI 1.6+)](#unified-login)
 - [👥 Account Profiles & Quota Monitoring](#accounts)
 - [🔍 How it Works (Technical Details)](#details)
 - [⚠️ Caveats & Warnings](#warnings)
@@ -116,14 +117,26 @@ The patcher neutralizes local eligibility checks and directs each client into it
 > [!NOTE]
 > The changes affect client-side decision logic only. This utility **does not** create server-side entitlements, bypass server authentication, or unlock paid features: model and feature availability still depends on server responses.
 
+### <a id="unified-login"></a>⚡ Important: New Unified Sign-In (Antigravity 2.40+ / CLI 1.6+)
+
+> [!IMPORTANT]
+> Starting with **Antigravity 2.40+** and **CLI 1.6+**, the built-in sign-in button uses the new unified-session flow (`unifiedLoginFlow`). Right after obtaining the OAuth token, the client queries Google's server for a license/plan (`license_required`) and rejects region-blocked accounts **before** the classic `PersonalAuthValidator.Validate` gate ever runs.
+
+`agy-manager` addresses this at two levels:
+
+1. **Secondary binary patch (primary solution):** for `cli`, `app`, and `extension` (x64 and arm64), the patcher now automatically applies a second gate that disables `authclient.unifiedLoginEnabled`. Built-in in-app sign-in then falls back to the classic OAuth flow handled by the patched eligibility gate.
+   - If you already patched with an older version of `agy-manager`, simply run `git pull` and `python manager.py patch` again — the manager detects the unpatched secondary gate and applies only what is missing while keeping your original `.agybak` intact.
+   - Older builds that do not contain `authclient.unifiedLoginEnabled` safely skip the secondary gate.
+2. **External sign-in flow (fallback):** [`python manager.py accounts cli-app login`](#login) (and **Sign in with Google** in the TUI) performs the classic Google OAuth flow directly from `manager.py` and writes the classic credential slot. It serves as a fallback in case Google removes the classic flow from in-app sign-in in future builds, and works on headless/SSH machines.
+
 ### Supported Targets
 
 | Target | Application | Patch Vector | Detection Marker |
 | :---: | :--- | :--- | :--- |
-| **`cli`** | **Antigravity CLI** (`agy` / `agy.exe`) | Binary-patches `agy` / `agy.exe` to neutralize the local `hasValidAuth` gate and select the `eligible` path. | `agy` / `agy.exe` |
-| **`app`** | **Antigravity App** (Electron) | Binary-patches the Go backend `language_server` / `language_server.exe` to neutralize the `hasValidAuth` gate and select the success path. | `resources/bin/language_server` / `resources/bin/language_server.exe` |
+| **`cli`** | **Antigravity CLI** (`agy` / `agy.exe`) | Binary-patches `agy` / `agy.exe` to neutralize the local `hasValidAuth` gate (`eligible` path) and disable `unifiedLoginEnabled` on newer builds. | `agy` / `agy.exe` |
+| **`app`** | **Antigravity App** (Electron) | Binary-patches the Go backend `language_server` / `language_server.exe` to neutralize the `hasValidAuth` gate (success path) and disable `unifiedLoginEnabled` on newer builds. | `resources/bin/language_server` / `resources/bin/language_server.exe` |
 | **`ide`** | **Antigravity IDE** (VS Code) | Patches the minified `main.js` to neutralize the local auth gate and select the shortened authentication path. | `resources/app/out/main.js` |
-| **`extension`** | **Antigravity Extension** (Extension) | Binary-patches the extension's Go backend `agy` (`--hub`) to neutralize the `hasValidAuth` gate and select the success path. | `.gemini/bin/agy` / `.gemini/bin/agy.exe` |
+| **`extension`** | **Antigravity Extension** (Extension) | Binary-patches the extension's Go backend `agy` (`--hub`) to neutralize the `hasValidAuth` gate (success path) and disable `unifiedLoginEnabled` on newer builds. | `.gemini/bin/agy` / `.gemini/bin/agy.exe` |
 
 > [!NOTE]
 > **Platform Support:** The `cli`, `app`, `ide`, and `extension` patches support Windows, Linux, and macOS. The `cli` patch carries separate x64 and arm64 machine-code signatures and automatically selects the one matching the executable architecture. The `app` patch follows the same model: its x64 signature targets Windows x64, Linux x64, and Intel macOS, while its dedicated arm64 signature targets Windows ARM64, Linux arm64, and Apple Silicon macOS. The App signatures are verified against 2.40.0 builds for Windows, Linux, and macOS on both architectures; selection follows the backend's architecture rather than the operating system's. The `ide` patch modifies JavaScript and therefore uses one architecture-independent signature across all platforms. The `extension` patch reuses the verified App x64 and ARM64 gates, confirmed against the agy 1.5.30 backend (Windows x64 and macOS ARM64). Extension startup and native macOS signing still require verification.
@@ -203,7 +216,7 @@ The interactive TUI runs via `python manager.py` (or `python manager.py menu`) i
 
 ### <a id="login"></a>Sign In With Google From the Patcher
 
-Antigravity 2.40+ signs in through its *unified session* flow, whose plan lookup refuses the accounts that the location check also blocks (`license_required`, “Your current account is not eligible…”). The patch only covers the classic validation, which never sees that login. `login` performs the classic personal Google sign-in of `language_server` (its public installed-app client, PKCE, a loopback callback) and stores the credential where the patched client reads it:
+Antigravity 2.40+ defaults to its *unified session* sign-in flow, whose plan lookup refuses accounts blocked by the location check (`license_required`, “Your current account is not eligible…”). The current binary patch for `cli`, `app`, and `extension` automatically disables `authclient.unifiedLoginEnabled` so in-app sign-in returns to the classic flow handled by the patched `PersonalAuthValidator.Validate`. The `login` command remains available for headless/SSH setups and as an external fallback that performs `language_server`'s classic personal Google sign-in (public installed-app client, PKCE, loopback callback) and stores the credential directly:
 
 | Platform | Classic credential written by `login` |
 | :--- | :--- |
@@ -236,6 +249,7 @@ At startup, the CLI reads the `hasValidAuth` field (the byte at offset `+8`) of 
 2. Without the patch, a zero `hasValidAuth` execution falls through and prints the error. The patch rewrites `cmp byte ptr [reg+8],0` to `test reg,reg` (+`NOP`): since `reg` is non-null here, the `jne` jump always selects the “eligible” branch.
 3. The local gate consequently selects the `eligible` path during both initial login and subsequent CLI runs; the server response and global product configuration remain unchanged.
 4. **arm64 builds** (Windows, Linux, and macOS) locate the same gate inside `handleAuthResult.func1` via `gopclntab`: `cbz xB,eligible` → `ldrb wF,[xB,#8]` → `tbnz wF,#0,eligible` → `[mov x0,xB]` → `bl IneligibilityFromResult` (verifying matching `cbz`/`tbnz` targets and the exact `bl` target). The patch replaces the flag load with `mov wF,#1` for the compiler-allocated register, so the existing `tbnz` always selects the eligible branch. Verified against CLI 1.5.30 for Windows, Linux (glibc and musl), and macOS ARM64, and against CLI 1.5.32 for macOS ARM64; `MultiGate` automatically selects the x64 or arm64 scanner.
+5. **Disabling unified login (`authclient.unifiedLoginEnabled`):** On builds containing `authclient.unifiedLoginEnabled`, the patcher also resolves it via `gopclntab`, verifies the `AGY_UNIFIED_LOGIN` literal and the `os.Getenv` → `strings.TrimSpace` → `strings.ToLower` call chain, and rewrites the stack-split prologue to return `false` immediately (`xor eax,eax ; ret ; nop` on x64, `mov w0,#0 ; ret` on arm64). On older builds without this symbol, the secondary gate is safely skipped; if the symbol is present but unrecognizable, patching safely aborts.
 </details>
 
 <details>
@@ -247,7 +261,8 @@ The Electron Antigravity App communicates with a local Go backend `language_serv
 2. The check and jump are overwritten with `mov byte ptr [reg+8],1` + `NOP`: the flag is forced to `true` and the conditional jump is removed, so execution continues along the success path.
 3. This validator's result is returned by `GetAuthStatus` and used by the login routine, so both locations receive the same forced-success verdict during initial login and subsequent restarts.
 4. **arm64 builds** (Windows ARM64, Linux arm64, and Apple Silicon macOS) locate the same gate inside `authclient.(*PersonalAuthValidator).Validate` via `gopclntab`: `ldrb wF,[xB,#8]` → `tbz wF,#0,skip` → `ldp/ldr [sp,#imm]` → `stp/str [xB,#0x60]`. The patch rewrites `ldrb;tbz` into `mov wF,#1 ; strb wF,[xB,#8]` for the compiler-allocated registers, independent of stack frame offsets. Verified against App 2.40.0 (Windows, Linux, and macOS ARM64) and agy 1.5.30 (Windows, Linux glibc/musl, macOS ARM64); `MultiGate` automatically selects the x64 or arm64 scanner.
-5. **Profile credential isolation (macOS ARM64):** Matches the fallback token constructor in backend 2.19.1: `adrp/add x3` → `mov x4,#29` → `stp x3,x4` → `filepath.Join`. The target address is resolved via Mach-O segments, the original literal is validated and replaced with the 28-byte profile filename, and the length instruction is changed to `mov x4,#28`. Duplicate or unsupported signatures safely abort before modification.
+5. **Disabling unified login (`authclient.unifiedLoginEnabled`):** On 2.40+ builds carrying `authclient.unifiedLoginEnabled`, the patcher also resolves it via `gopclntab`, verifies `AGY_UNIFIED_LOGIN` and `os.Getenv` → `strings.TrimSpace` → `strings.ToLower`, and rewrites the entry to return `false` (`xor eax,eax ; ret ; nop` on x64, `mov w0,#0 ; ret` on arm64), keeping in-app sign-in on the classic `PersonalAuthValidator.Validate` path. Older builds without this symbol safely skip the secondary gate.
+6. **Profile credential isolation (macOS ARM64):** Matches the fallback token constructor in backend 2.19.1: `adrp/add x3` → `mov x4,#29` → `stp x3,x4` → `filepath.Join`. The target address is resolved via Mach-O segments, the original literal is validated and replaced with the 28-byte profile filename, and the length instruction is changed to `mov x4,#28`. Duplicate or unsupported signatures safely abort before modification.
 </details>
 
 <details>
@@ -259,6 +274,7 @@ The Google Antigravity extension runs the downloaded `agy` binary with `--hub` a
 2. The comparison and jump are overwritten with `mov byte ptr [reg+8],1` + `NOP`: the validity flag is forced to `true` and execution proceeds down the success path.
 3. As a result, both `Login` and `GetAuthStatus` deliver a forced-success verdict directly to the hub UI, independent of the standard CLI's terminal gate.
 4. **ARM64 builds:** The target reuses the App `gopclntab` scanner for AArch64: `ldrb wF,[xB,#8]` → `tbz wF,#0,skip` → `ldp/ldr [sp,#imm]` → `stp/str [xB,#0x60]`. Replacing `ldrb;tbz` with `mov wF,#1 ; strb wF,[xB,#8]` sets the flag and continues along the success path regardless of register allocation or stack offset. Temporary copies of all official agy 1.5.30 ARM64 builds (Windows, Linux glibc/musl, macOS ARM64) passed unique match checks, patch/status/restore, pristine-backup checks, and combined CLI/Extension patching; restored SHA-256 matches the original. These checks ran on Windows; extension startup and native macOS signing have not yet been verified.
+5. **Disabling unified login (`authclient.unifiedLoginEnabled`):** On builds carrying `authclient.unifiedLoginEnabled`, the same `gopclntab` gate (returning `false` on x64/arm64) is applied as in CLI and App.
 </details>
 
 <details>

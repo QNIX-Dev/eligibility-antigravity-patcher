@@ -298,24 +298,76 @@ def _go_validator_fixture(arch="x64"):
     return funcs, fn_code, 0, expected_fix
 
 
+def _go_unified_login_fixture(arch="x64", text_va=0x1000, env_literal=b"AGY_UNIFIED_LOGIN"):
+    """Build real App/CLI authclient.unifiedLoginEnabled code plus stdlib stubs."""
+    stub = (b"\xc3" * 16) if arch == "x64" else (b"\xc0\x03\x5f\xd6" * 4)
+    stubs = stub * 3  # 0x00=os.Getenv, 0x10=strings.TrimSpace, 0x20=strings.ToLower
+    fn_off = len(stubs)  # 0x30
+    if arch == "x64":
+        fn_len = 0x60
+        lit_off = fn_off + fn_len  # 0x90
+        lea_disp = struct.pack("<i", lit_off - (fn_off + 6 + 7))
+        call_getenv = struct.pack("<i", 0x00 - (fn_off + 13 + 5))
+        call_trim = struct.pack("<i", 0x10 - (fn_off + 18 + 5))
+        call_lower = struct.pack("<i", 0x20 - (fn_off + 23 + 5))
+        fn_code = (
+            b"\x49\x3b\x66\x10"      # cmp rsp, [r14+0x10]
+            + b"\x76\x50"            # jbe +0x56 (within fn_len)
+            + b"\x48\x8d\x05" + lea_disp
+            + b"\xe8" + call_getenv
+            + b"\xe8" + call_trim
+            + b"\xe8" + call_lower
+        ).ljust(fn_len - 1, b"\x90") + b"\xc3"
+        expected_fix = b"\x31\xc0\xc3\x90"
+    else:
+        fn_len = 0x40
+        lit_off = fn_off + fn_len  # 0x70
+        page_off = (text_va + lit_off) & 0xFFF
+        bl = lambda pos, dst: 0x94000000 | (((dst - (fn_off + pos)) // 4) & 0x03FFFFFF)
+        fn_code = struct.pack(
+            "<IIIIIIIIIIIIIIII",
+            0xF9400B90,                          # ldr x16, [x28, #16]
+            0xEB3063FF,                          # cmp sp, x16
+            0x54000189,                          # b.ls +0x30 (offset 0x38)
+            0x90000000,                          # adrp x0, #0
+            0x91000000 | (page_off << 10),       # add x0, x0, #page_off
+            bl(0x14, 0x00),                      # bl os.Getenv
+            bl(0x18, 0x10),                      # bl strings.TrimSpace
+            bl(0x1C, 0x20),                      # bl strings.ToLower
+            0xD503201F, 0xD503201F, 0xD503201F, 0xD503201F,
+            0xD503201F, 0xD503201F, 0xD503201F, 0xD65F03C0,
+        )
+        expected_fix = struct.pack("<II", 0x52800000, 0xD65F03C0)
+    code = stubs + fn_code + env_literal + b"\0"
+    funcs = [
+        (b"os.Getenv", 0x00, 0x10),
+        (b"strings.TrimSpace", 0x10, 0x20),
+        (b"strings.ToLower", 0x20, 0x30),
+        (b"google3/third_party/jetski/language_server/auth_client/authclient.unifiedLoginEnabled", fn_off, fn_off + fn_len),
+    ]
+    return funcs, code, fn_off, expected_fix
+
+
 class SignatureAndFormatTests(unittest.TestCase):
     def test_current_signatures_recognize_original_patched_and_reject_invalid(self):
         # Verify PE, ELF, and Mach-O gopclntab resolution for x64 and arm64.
         builders = (
-            ("pe", "x64", lambda f, c: (_minimal_go_pe(f, c, 0x8664), 0x200)),
-            ("pe", "arm64", lambda f, c: (_minimal_go_pe(f, c, 0xAA64), 0x200)),
-            ("elf", "x64", lambda f, c: (_minimal_go_elf(f, c, 0x3E), 0x100)),
-            ("elf", "arm64", lambda f, c: (_minimal_go_elf(f, c, 0xB7), 0x100)),
-            ("macho", "x64", lambda f, c: (_minimal_go_macho(f, c, 0x01000007), 0x200)),
-            ("macho", "arm64", lambda f, c: (_minimal_go_macho(f, c, 0x0100000C), 0x200)),
+            ("pe", "x64", 0x140001000, lambda f, c: (_minimal_go_pe(f, c, 0x8664), 0x200)),
+            ("pe", "arm64", 0x140001000, lambda f, c: (_minimal_go_pe(f, c, 0xAA64), 0x200)),
+            ("elf", "x64", 0x100, lambda f, c: (_minimal_go_elf(f, c, 0x3E), 0x100)),
+            ("elf", "arm64", 0x100, lambda f, c: (_minimal_go_elf(f, c, 0xB7), 0x100)),
+            ("macho", "x64", 0x200, lambda f, c: (_minimal_go_macho(f, c, 0x01000007), 0x200)),
+            ("macho", "arm64", 0x200, lambda f, c: (_minimal_go_macho(f, c, 0x0100000C), 0x200)),
         )
-        for fmt, arch, build in builders:
+        for fmt, arch, text_va, build in builders:
             cli_funcs, cli_code, cli_rel, cli_fix = _go_cli_fixture(arch)
             val_funcs, val_code, val_rel, val_fix = _go_validator_fixture(arch)
+            uni_funcs, uni_code, uni_rel, uni_fix = _go_unified_login_fixture(arch, text_va=text_va)
             for target_name, multi, funcs, code, rel, expected_fix in (
                 ("cli", manager.CLI_GATE, cli_funcs, cli_code, cli_rel, cli_fix),
                 ("app", manager.APP_GATE, val_funcs, val_code, val_rel, val_fix),
                 ("extension", manager.EXTENSION_GATE, val_funcs, val_code, val_rel, val_fix),
+                ("unified_login", manager.UNIFIED_LOGIN_GATE, uni_funcs, uni_code, uni_rel, uni_fix),
             ):
                 with self.subTest(fmt=fmt, arch=arch, target=target_name):
                     img, text_off = build(funcs, code)
@@ -347,6 +399,80 @@ class SignatureAndFormatTests(unittest.TestCase):
             manager._scan_cli_arm64_code(cli_arm_code[0x20:], 0x20, 0x10)
         with self.assertRaises(manager.SignatureNotFound):
             manager.CLI_GATE.resolve(_minimal_pe(code=b"\x90" * 32), arch="x64")
+
+        # Reject unifiedLoginEnabled when env literal or prologue does not match,
+        # and distinguish absent symbol (OptionalGateAbsent) from broken symbol (SignatureNotFound).
+        for arch, machine in (("x64", 0x8664), ("arm64", 0xAA64)):
+            bad_funcs, bad_code, _, _ = _go_unified_login_fixture(
+                arch, text_va=0x140001000, env_literal=b"WRONG_ENV_VAR_XYZ"
+            )
+            bad_img = _minimal_go_pe(bad_funcs, bad_code, machine)
+            with self.assertRaises(manager.SignatureNotFound) as ctx:
+                manager.UNIFIED_LOGIN_GATE.resolve(bad_img, ((0x200, 0x200 + len(bad_code)),), arch=arch)
+            self.assertNotIsInstance(ctx.exception, manager.OptionalGateAbsent)
+
+            val_funcs, val_code, _, _ = _go_validator_fixture(arch)
+            old_img = _minimal_go_pe(val_funcs, val_code, machine)
+            with self.assertRaises(manager.OptionalGateAbsent):
+                manager.UNIFIED_LOGIN_GATE.resolve(old_img, ((0x200, 0x200 + len(val_code)),), arch=arch)
+
+        # Optional unifiedLoginEnabled transaction lifecycle: older build, combined patch,
+        # upgrade from primary-only patched build, and safe failure when symbol is unrecognizable.
+        with tempfile.TemporaryDirectory() as tmp:
+            val_funcs, val_code, _, val_fix = _go_validator_fixture("x64")
+            uni_funcs, uni_code, uni_rel, uni_fix = _go_unified_login_fixture("x64", text_va=0x140001000)
+            # Older build (no unifiedLoginEnabled symbol) still patches cleanly.
+            old_path = os.path.join(tmp, "old_server.exe")
+            _write(old_path, _minimal_go_pe(val_funcs, val_code, 0x8664))
+            self.assertEqual(manager.gate_status(old_path, manager.APP_GATE, (manager.UNIFIED_LOGIN_GATE,)), "unpatched")
+            self.assertTrue(manager.gate_patch(old_path, manager.APP_GATE, "App", (manager.UNIFIED_LOGIN_GATE,)))
+            self.assertEqual(manager.gate_status(old_path, manager.APP_GATE, (manager.UNIFIED_LOGIN_GATE,)), "patched")
+
+            # Combined build: both PersonalAuthValidator.Validate and unifiedLoginEnabled.
+            val_pad = len(uni_code) + ((-len(uni_code)) & 0xF)
+            combo_code = uni_code.ljust(val_pad, b"\x90") + val_code
+            combo_funcs = uni_funcs + [(val_funcs[0][0], val_pad, val_pad + len(val_code))]
+            combo_img = _minimal_go_pe(combo_funcs, combo_code, 0x8664)
+            combo_path = os.path.join(tmp, "combo_server.exe")
+            _write(combo_path, combo_img)
+            self.assertEqual(manager.gate_status(combo_path, manager.APP_GATE, (manager.UNIFIED_LOGIN_GATE,)), "unpatched")
+            self.assertTrue(manager.gate_patch(combo_path, manager.APP_GATE, "App", (manager.UNIFIED_LOGIN_GATE,)))
+            self.assertEqual(manager.gate_status(combo_path, manager.APP_GATE, (manager.UNIFIED_LOGIN_GATE,)), "patched")
+            self.assertTrue(manager.restore_file(combo_path))
+            with open(combo_path, "rb") as handle:
+                self.assertEqual(handle.read(), combo_img)
+
+            # Upgrade path: primary gate already patched with pristine .agybak -> patches unifiedLoginEnabled only.
+            upg_path = os.path.join(tmp, "upgrade_server.exe")
+            _write(upg_path + manager.BAK, combo_img)
+            val_off = 0x200 + val_pad
+            partial_img = combo_img[:val_off] + val_fix + combo_img[val_off + len(val_fix):]
+            _write(upg_path, partial_img)
+            self.assertEqual(manager.gate_status(upg_path, manager.APP_GATE, (manager.UNIFIED_LOGIN_GATE,)), "unpatched")
+            self.assertTrue(manager.gate_patch(upg_path, manager.APP_GATE, "App", (manager.UNIFIED_LOGIN_GATE,)))
+            self.assertEqual(manager.gate_status(upg_path, manager.APP_GATE, (manager.UNIFIED_LOGIN_GATE,)), "patched")
+            with open(upg_path + manager.BAK, "rb") as handle:
+                self.assertEqual(handle.read(), combo_img)
+            with open(upg_path, "rb") as handle:
+                final_bytes = handle.read()
+            self.assertEqual(final_bytes[0x200 + uni_rel:0x200 + uni_rel + len(uni_fix)], uni_fix)
+
+            # Broken unifiedLoginEnabled symbol present -> refuse to patch safely.
+            bad_uni_funcs, bad_uni_code, _, _ = _go_unified_login_fixture(
+                "x64", text_va=0x140001000, env_literal=b"WRONG_ENV_VAR_XYZ"
+            )
+            bad_pad = len(bad_uni_code) + ((-len(bad_uni_code)) & 0xF)
+            bad_combo = _minimal_go_pe(
+                bad_uni_funcs + [(val_funcs[0][0], bad_pad, bad_pad + len(val_code))],
+                bad_uni_code.ljust(bad_pad, b"\x90") + val_code,
+                0x8664,
+            )
+            bad_path = os.path.join(tmp, "bad_combo.exe")
+            _write(bad_path, bad_combo)
+            self.assertEqual(manager.gate_status(bad_path, manager.APP_GATE, (manager.UNIFIED_LOGIN_GATE,)), "unknown")
+            self.assertFalse(manager.gate_patch(bad_path, manager.APP_GATE, "App", (manager.UNIFIED_LOGIN_GATE,)))
+            with open(bad_path, "rb") as handle:
+                self.assertEqual(handle.read(), bad_combo)
 
         token = bytes.fromhex("c39400d0 63c83d91 a40380d2 e39306a9 e0230191 e10740b2 e20301aa 4791ac97 e18303a9")
         tgate = manager.DESKTOP_TOKEN_GATE_ARM64

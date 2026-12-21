@@ -186,7 +186,7 @@ def _files_equal(first: str, second: str) -> bool:
 def _unique_binary_gates() -> tuple[MultiGate, ...]:
     seen: set[tuple[Any, ...]] = set()
     unique: list[MultiGate] = []
-    for gate in (CLI_GATE, APP_GATE, EXTENSION_GATE):
+    for gate in (CLI_GATE, APP_GATE, EXTENSION_GATE, UNIFIED_LOGIN_GATE):
         key = gate.gates
         if key not in seen:
             seen.add(key)
@@ -691,6 +691,14 @@ class SignatureNotFound(LookupError):
     """Raised when no matching original or patched signature exists."""
 
 
+class GoSymbolNotFound(SignatureNotFound):
+    """Raised when a target Go symbol is absent from gopclntab."""
+
+
+class OptionalGateAbsent(SignatureNotFound):
+    """Raised when an optional secondary gate's target symbol is absent from an older build."""
+
+
 class SignatureAmbiguous(LookupError):
     """Raised when multiple or mixed signatures prevent safe patching."""
 
@@ -1182,7 +1190,7 @@ class _GoPclntab:
             cached = tuple(hits)
             self._cache[suffix] = cached
         if not cached:
-            raise SignatureNotFound("Go target function not found in gopclntab")
+            raise GoSymbolNotFound("Go target function not found in gopclntab")
         if len(cached) > 1:
             raise SignatureAmbiguous("Go target function is not unique in gopclntab")
         _, func_start, func_end = cached[0]
@@ -1297,15 +1305,21 @@ class MultiGate:
             for gate in self.gates
             if arch is None or gate.arch is None or gate.arch == arch
         ]
+        saw_absent = False
+        saw_other_not_found = False
         for gate in eligible:
             try:
                 matches.append(gate.resolve(data, ranges, arch, pcln_cache=pcln_cache))
+            except OptionalGateAbsent:
+                saw_absent = True
             except SignatureNotFound:
-                pass
+                saw_other_not_found = True
         if len(matches) > 1:
             raise SignatureAmbiguous("multiple architecture gate signatures matched")
         if matches:
             return matches[0]
+        if saw_absent and not saw_other_not_found:
+            raise OptionalGateAbsent("optional gate target symbol not present")
         raise SignatureNotFound("no architecture gate signature matched (unsupported version?)")
 
 
@@ -1440,19 +1454,52 @@ def _cli_binary_path(path: str) -> str:
     return path
 
 
-def gate_status(path: str, gate: Gate | GoGate | MultiGate) -> str:
+def _resolve_gate_plan(
+    data: bytes | mmap.mmap,
+    ranges: RangeList,
+    arch: str | None,
+    gate: Gate | GoGate | MultiGate,
+    optional_gates: Sequence[Gate | GoGate | MultiGate] = (),
+) -> list[tuple[str, int, Gate | PatchSpec]]:
+    """Resolve the primary gate plus any applicable optional gates in one scan."""
+    pcln_cache: dict[str, _GoPclntab | None] = {}
+    plan = [gate.resolve(data, ranges, arch, pcln_cache=pcln_cache)]
+    for opt_gate in optional_gates:
+        try:
+            plan.append(opt_gate.resolve(data, ranges, arch, pcln_cache=pcln_cache))
+        except OptionalGateAbsent:
+            continue
+    for idx, (_, off_a, spec_a) in enumerate(plan):
+        end_a = off_a + len(spec_a.fix)
+        for _, off_b, spec_b in plan[idx + 1:]:
+            if off_a < off_b + len(spec_b.fix) and off_b < end_a:
+                raise SignatureAmbiguous("overlapping gate patch ranges")
+    return plan
+
+
+def gate_status(
+    path: str,
+    gate: Gate | GoGate | MultiGate,
+    optional_gates: Sequence[Gate | GoGate | MultiGate] = (),
+) -> str:
     try:
         wrapper_status = _wrapper_status(path)
         if wrapper_status:
             return wrapper_status
         ranges, arch = executable_info(path)
         with mapped(path) as data:
-            return gate.resolve(data, ranges, arch)[0]
+            plan = _resolve_gate_plan(data, ranges, arch, gate, optional_gates)
+            return "patched" if all(state == "patched" for state, _, _ in plan) else "unpatched"
     except (LookupError, OSError, ValueError):
         return "unknown"
 
 
-def gate_patch(path: str, gate: Gate | GoGate | MultiGate, app: str) -> bool:
+def gate_patch(
+    path: str,
+    gate: Gate | GoGate | MultiGate,
+    app: str,
+    optional_gates: Sequence[Gate | GoGate | MultiGate] = (),
+) -> bool:
     if sys.platform == "darwin":
         path = os.path.realpath(path)
     wrapper_status = _wrapper_status(path)
@@ -1468,11 +1515,11 @@ def gate_patch(path: str, gate: Gate | GoGate | MultiGate, app: str) -> bool:
     try:
         ranges, arch = executable_info(path)
         with mapped(path) as data:
-            kind, offset, matched_gate = gate.resolve(data, ranges, arch)
+            plan = _resolve_gate_plan(data, ranges, arch, gate, optional_gates)
     except (LookupError, OSError, ValueError) as exc:
         warn(str(exc))
         return False
-    if kind == "patched":
+    if all(state == "patched" for state, _, _ in plan):
         ok(f"{app} already patched")
         return True
     bak = make_backup(path, binary=True)
@@ -1486,7 +1533,7 @@ def gate_patch(path: str, gate: Gate | GoGate | MultiGate, app: str) -> bool:
                 raise OSError("patch snapshot verification failed")
             if not _files_equal(before, bak) and not _binary_backup_matches(before, bak):
                 raise OSError("target changed after backup")
-            return _gate_write(path, gate, offset, matched_gate, before, app)
+            return _gate_write(path, gate, plan, before, app, optional_gates)
     except Exception as exc:
         warn(f"{app} patch failed: {exc}")
         return False
@@ -1495,11 +1542,13 @@ def gate_patch(path: str, gate: Gate | GoGate | MultiGate, app: str) -> bool:
 def _gate_write(
     path: str,
     gate: Gate | GoGate | MultiGate,
-    offset: int,
-    matched_gate: Gate | PatchSpec,
+    plan: list[tuple[str, int, Gate | PatchSpec]],
     before: str,
     app: str,
+    optional_gates: Sequence[Gate | GoGate | MultiGate] = (),
 ) -> bool:
+    pending = [(offset, spec) for state, offset, spec in plan if state == "unpatched"]
+    expected_final = [("patched", offset, spec) for _, offset, spec in plan]
     write_started = False
     try:
         if not _files_equal(path, before):
@@ -1517,33 +1566,30 @@ def _gate_write(
             ranges, arch = executable_info(writable)
             with open(writable, "r+b") as file_obj:
                 with _scan_data(file_obj) as data:
-                    current_kind, current_off, current_gate = gate.resolve(data, ranges, arch)
-                if (
-                    current_kind != "unpatched"
-                    or current_off != offset
-                    or current_gate != matched_gate
-                ):
+                    current_plan = _resolve_gate_plan(data, ranges, arch, gate, optional_gates)
+                if current_plan != plan:
                     raise OSError("target changed before patch write")
-                file_obj.seek(offset)
                 if writable == path:
                     write_started = True
-                file_obj.write(matched_gate.fix)
+                for offset, spec in pending:
+                    file_obj.seek(offset)
+                    file_obj.write(spec.fix)
                 _fsync_file(file_obj)
             if writable != path:
                 with mapped(writable) as data:
-                    if gate.resolve(data, ranges, arch) != ("patched", offset, matched_gate):
+                    if _resolve_gate_plan(data, ranges, arch, gate, optional_gates) != expected_final:
                         raise OSError("staged signature verification failed")
                 ranges, arch = executable_info(path)
                 with mapped(path) as data:
-                    current = gate.resolve(data, ranges, arch)
-                if current != ("unpatched", offset, matched_gate) or not _files_equal(path, before):
+                    current_plan = _resolve_gate_plan(data, ranges, arch, gate, optional_gates)
+                if current_plan != plan or not _files_equal(path, before):
                     raise OSError("target changed before patch replacement")
                 os.replace(writable, path)
                 write_started = True
         ranges, arch = executable_info(path)
         with mapped(path) as data:
-            final_kind, final_off, final_gate = gate.resolve(data, ranges, arch)
-        if final_kind != "patched" or final_off != offset or final_gate != matched_gate:
+            final_plan = _resolve_gate_plan(data, ranges, arch, gate, optional_gates)
+        if final_plan != expected_final:
             raise OSError("post-write signature verification failed")
     except Exception as exc:
         try:
@@ -1561,7 +1607,8 @@ def _gate_write(
             else f"automatic rollback failed — restore {os.path.basename(path) + BAK} manually"
         )
         return False
-    _patch_success(app, matched_gate.desc, offset)
+    for offset, spec in pending:
+        _patch_success(app, spec.desc, offset)
     return True
 
 
@@ -1572,6 +1619,11 @@ def _gate_write(
 _CLI_HANDLE_AUTH_SYMBOL = b"backend.(*ServerBackend).handleAuthResult.func1\0"
 _CLI_INELIGIBLE_SYMBOL = b"backend.IneligibilityFromResult\0"
 _VALIDATOR_SYMBOL = b"authclient.(*PersonalAuthValidator).Validate\0"
+_UNIFIED_LOGIN_SYMBOL = b"authclient.unifiedLoginEnabled\0"
+_OS_GETENV_SYMBOL = b"os.Getenv\0"
+_STRINGS_TRIM_SYMBOL = b"strings.TrimSpace\0"
+_STRINGS_LOWER_SYMBOL = b"strings.ToLower\0"
+_UNIFIED_LOGIN_ENV = b"AGY_UNIFIED_LOGIN"
 
 # x64 register numbers usable directly in [reg+disp8] without SIB/disp0 special cases.
 _X64_BASE_REGS = (0, 1, 2, 3, 6, 7, 8, 9, 10, 11, 14, 15)
@@ -1969,6 +2021,161 @@ APP_GATE = MultiGate(APP_GATE_X64, APP_GATE_ARM64)
 
 # Extension shares authclient.(*PersonalAuthValidator).Validate with App.
 EXTENSION_GATE = MultiGate(APP_GATE_X64, APP_GATE_ARM64)
+
+
+def _code_va_targets(code: bytes | memoryview, fva: int, arch: str) -> list[int]:
+    """Collect RIP-relative lea (x64) or adrp+add (arm64) target virtual addresses."""
+    targets: list[int] = []
+    if arch == "x64":
+        for pos in range(len(code) - 6):
+            if code[pos] in (0x48, 0x4C) and code[pos + 1] == 0x8D and (code[pos + 2] & 0xC7) == 0x05:
+                disp = struct.unpack_from("<i", code, pos + 3)[0]
+                targets.append(fva + pos + 7 + disp)
+    elif arch == "arm64":
+        adrp_pages: dict[int, int] = {}
+        for pos in range(0, len(code) - 3, 4):
+            insn = struct.unpack_from("<I", code, pos)[0]
+            if (insn & 0x9F000000) == 0x90000000:
+                rd = insn & 0x1F
+                imm = (((insn >> 5) & 0x7FFFF) << 2) | ((insn >> 29) & 0x3)
+                if imm & (1 << 20):
+                    imm -= 1 << 21
+                adrp_pages[rd] = ((fva + pos) & ~0xFFF) + (imm << 12)
+            elif (insn & 0xFFC00000) == 0x91000000:
+                rn = (insn >> 5) & 0x1F
+                if rn in adrp_pages:
+                    targets.append(adrp_pages[rn] + ((insn >> 10) & 0xFFF))
+    return targets
+
+
+def _has_env_literal(
+    data: bytes | mmap.mmap,
+    pcln: _GoPclntab,
+    code_prefix: bytes,
+    func_start: int,
+    arch: str,
+    literal: bytes,
+) -> bool:
+    fva = pcln.layout.foff_to_va(func_start)
+    if fva is None:
+        return False
+    for va in _code_va_targets(code_prefix, fva, arch):
+        fo = pcln.layout.va_to_foff(va)
+        if fo is not None and data[fo:fo + len(literal)] == literal:
+            return True
+    return False
+
+
+def _scan_unified_login_x64(
+    data: bytes | mmap.mmap, pcln: _GoPclntab, ranges: RangeList
+) -> tuple[str, int, bytes]:
+    """Locate authclient.unifiedLoginEnabled (x64) and force it to return false.
+
+    Matches Go's stack-split entry (cmp rsp,[r14+0x10] ; jbe morestack) or our
+    patched entry (xor eax,eax ; ret ; nop), while verifying the body loads
+    AGY_UNIFIED_LOGIN and calls os.Getenv -> strings.TrimSpace -> strings.ToLower.
+    """
+    try:
+        func_start, func_end = pcln.find_function(_UNIFIED_LOGIN_SYMBOL, ranges)
+    except GoSymbolNotFound:
+        raise OptionalGateAbsent("authclient.unifiedLoginEnabled not present") from None
+    getenv_off, _ = pcln.find_function(_OS_GETENV_SYMBOL, ranges)
+    trim_off, _ = pcln.find_function(_STRINGS_TRIM_SYMBOL, ranges)
+    lower_off, _ = pcln.find_function(_STRINGS_LOWER_SYMBOL, ranges)
+    code = bytes(data[func_start:func_end])
+    fix = b"\x31\xc0\xc3\x90"  # xor eax,eax ; ret ; nop
+    if len(code) < 24:
+        raise SignatureNotFound("unifiedLoginEnabled function too small")
+    if code[:4] == b"\x49\x3b\x66\x10":  # cmp rsp, [r14+0x10]
+        state = "unpatched"
+    elif code[:4] == fix:
+        state = "patched"
+    else:
+        raise SignatureNotFound("unifiedLoginEnabled x64 entry mismatch")
+    jbe = _read_x64_jcc(code, 4, 0x76, 0x86)
+    if jbe is None or not (jbe[0] < jbe[1] < len(code)):
+        raise SignatureNotFound("unifiedLoginEnabled x64 stack-check jump mismatch")
+    getenv_pos = trim_pos = lower_pos = None
+    for pos in range(jbe[0], len(code) - 4):
+        if code[pos] != 0xE8:
+            continue
+        dst = func_start + pos + 5 + struct.unpack_from("<i", code, pos + 1)[0]
+        if dst == getenv_off and getenv_pos is None:
+            getenv_pos = pos
+        elif dst == trim_off and getenv_pos is not None and trim_pos is None:
+            trim_pos = pos
+        elif dst == lower_off and trim_pos is not None and lower_pos is None:
+            lower_pos = pos
+    if getenv_pos is None or trim_pos is None or lower_pos is None:
+        raise SignatureNotFound("unifiedLoginEnabled x64 call chain mismatch")
+    if not _has_env_literal(data, pcln, code[:getenv_pos], func_start, "x64", _UNIFIED_LOGIN_ENV):
+        raise SignatureNotFound("unifiedLoginEnabled x64 env literal mismatch")
+    return state, func_start, fix
+
+
+def _scan_unified_login_arm64(
+    data: bytes | mmap.mmap, pcln: _GoPclntab, ranges: RangeList
+) -> tuple[str, int, bytes]:
+    """Locate authclient.unifiedLoginEnabled (arm64) and force it to return false.
+
+    Matches Go's stack-split entry (ldr x16,[x28,#16] ; cmp sp,x16 ; b.ls morestack)
+    or our patched entry (mov w0,#0 ; ret), while verifying the body loads
+    AGY_UNIFIED_LOGIN and calls os.Getenv -> strings.TrimSpace -> strings.ToLower.
+    """
+    try:
+        func_start, func_end = pcln.find_function(_UNIFIED_LOGIN_SYMBOL, ranges)
+    except GoSymbolNotFound:
+        raise OptionalGateAbsent("authclient.unifiedLoginEnabled not present") from None
+    getenv_off, _ = pcln.find_function(_OS_GETENV_SYMBOL, ranges)
+    trim_off, _ = pcln.find_function(_STRINGS_TRIM_SYMBOL, ranges)
+    lower_off, _ = pcln.find_function(_STRINGS_LOWER_SYMBOL, ranges)
+    code = bytes(data[func_start:func_end])
+    orig = struct.pack("<II", 0xF9400B90, 0xEB3063FF)  # ldr x16,[x28,#16] ; cmp sp,x16
+    fix = struct.pack("<II", 0x52800000, 0xD65F03C0)   # mov w0,#0 ; ret
+    if len(code) < 32:
+        raise SignatureNotFound("unifiedLoginEnabled function too small")
+    if code[:8] == orig:
+        state = "unpatched"
+    elif code[:8] == fix:
+        state = "patched"
+    else:
+        raise SignatureNotFound("unifiedLoginEnabled arm64 entry mismatch")
+    ins2 = struct.unpack_from("<I", code, 8)[0]
+    if (ins2 & 0xFF00001F) != 0x54000009:  # b.ls morestack
+        raise SignatureNotFound("unifiedLoginEnabled arm64 stack-check branch mismatch")
+    bls_target = 8 + _sign_extend((ins2 >> 5) & 0x7FFFF, 19) * 4
+    if not (12 <= bls_target < len(code)):
+        raise SignatureNotFound("unifiedLoginEnabled arm64 stack-check target out of bounds")
+    getenv_pos = trim_pos = lower_pos = None
+    for pos in range(12, len(code) - 3, 4):
+        ins = struct.unpack_from("<I", code, pos)[0]
+        if (ins & 0xFC000000) != 0x94000000:  # bl target
+            continue
+        dst = func_start + pos + _sign_extend(ins & 0x03FFFFFF, 26) * 4
+        if dst == getenv_off and getenv_pos is None:
+            getenv_pos = pos
+        elif dst == trim_off and getenv_pos is not None and trim_pos is None:
+            trim_pos = pos
+        elif dst == lower_off and trim_pos is not None and lower_pos is None:
+            lower_pos = pos
+    if getenv_pos is None or trim_pos is None or lower_pos is None:
+        raise SignatureNotFound("unifiedLoginEnabled arm64 call chain mismatch")
+    if not _has_env_literal(data, pcln, code[:getenv_pos], func_start, "arm64", _UNIFIED_LOGIN_ENV):
+        raise SignatureNotFound("unifiedLoginEnabled arm64 env literal mismatch")
+    return state, func_start, fix
+
+
+UNIFIED_LOGIN_GATE_X64 = GoGate(
+    _scan_unified_login_x64,
+    desc="unifiedLoginEnabled=false (x64)",
+    arch="x64",
+)
+UNIFIED_LOGIN_GATE_ARM64 = GoGate(
+    _scan_unified_login_arm64,
+    desc="unifiedLoginEnabled=false (arm64)",
+    arch="arm64",
+)
+UNIFIED_LOGIN_GATE = MultiGate(UNIFIED_LOGIN_GATE_X64, UNIFIED_LOGIN_GATE_ARM64)
 
 
 def extension_default_paths() -> list[str]:
@@ -2891,27 +3098,8 @@ def _unified_oauth_from_data(
     if fva is None:
         return None
     code = data[fstart:fend]
-    va_targets: list[int] = []
-    if arch == "x64":
-        for pos in range(len(code) - 7):
-            if code[pos] in (0x48, 0x4C) and code[pos + 1] == 0x8D and (code[pos + 2] & 0xC7) == 0x05:
-                disp = struct.unpack_from("<i", code, pos + 3)[0]
-                va_targets.append(fva + pos + 7 + disp)
-    elif arch == "arm64":
-        adrp_pages: dict[int, int] = {}
-        for pos in range(0, len(code) - 3, 4):
-            insn = struct.unpack_from("<I", code, pos)[0]
-            if (insn & 0x9F000000) == 0x90000000:
-                rd = insn & 0x1F
-                imm = (((insn >> 5) & 0x7FFFF) << 2) | ((insn >> 29) & 0x3)
-                if imm & (1 << 20):
-                    imm -= 1 << 21
-                adrp_pages[rd] = ((fva + pos) & ~0xFFF) + (imm << 12)
-            elif (insn & 0xFFC00000) == 0x91000000:
-                rn = (insn >> 5) & 0x1F
-                if rn in adrp_pages:
-                    va_targets.append(adrp_pages[rn] + ((insn >> 10) & 0xFFF))
-    else:
+    va_targets = _code_va_targets(code, fva, arch)
+    if not va_targets:
         return None
 
     cids: set[str] = set()
@@ -4392,14 +4580,22 @@ SPEC: dict[str, dict[str, Any]] = {
     "cli": {
         "name": "Antigravity CLI",
         "find": cli_default_paths,
-        "status": functools.partial(gate_status, gate=CLI_GATE),
-        "patch": functools.partial(gate_patch, gate=CLI_GATE, app="CLI"),
+        "status": functools.partial(
+            gate_status, gate=CLI_GATE, optional_gates=(UNIFIED_LOGIN_GATE,)
+        ),
+        "patch": functools.partial(
+            gate_patch, gate=CLI_GATE, app="CLI", optional_gates=(UNIFIED_LOGIN_GATE,)
+        ),
     },
     "app": {
         "name": "Antigravity App",
         "find": app_default_bins,
-        "status": functools.partial(gate_status, gate=APP_GATE),
-        "patch": functools.partial(gate_patch, gate=APP_GATE, app="App"),
+        "status": functools.partial(
+            gate_status, gate=APP_GATE, optional_gates=(UNIFIED_LOGIN_GATE,)
+        ),
+        "patch": functools.partial(
+            gate_patch, gate=APP_GATE, app="App", optional_gates=(UNIFIED_LOGIN_GATE,)
+        ),
     },
     "ide": {
         "name": "Antigravity IDE",
@@ -4410,8 +4606,12 @@ SPEC: dict[str, dict[str, Any]] = {
     "extension": {
         "name": "Antigravity IDE Extension",
         "find": extension_default_paths,
-        "status": functools.partial(gate_status, gate=EXTENSION_GATE),
-        "patch": functools.partial(gate_patch, gate=EXTENSION_GATE, app="IDE Extension"),
+        "status": functools.partial(
+            gate_status, gate=EXTENSION_GATE, optional_gates=(UNIFIED_LOGIN_GATE,)
+        ),
+        "patch": functools.partial(
+            gate_patch, gate=EXTENSION_GATE, app="IDE Extension", optional_gates=(UNIFIED_LOGIN_GATE,)
+        ),
     },
 }
 
