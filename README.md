@@ -128,7 +128,7 @@ cd eligibility-antigravity-patcher
 > [!NOTE]
 > **Поддержка платформ:** Патчи `cli`, `app`, `ide` и `extension` поддерживают Windows, Linux и macOS. Патч `cli` содержит отдельные x64- и arm64-сигнатуры машинного кода и автоматически выбирает нужную по архитектуре исполняемого файла. Патч `app` устроен так же: x64-сигнатура предназначена для Windows x64, Linux x64 и Intel macOS, а отдельная arm64-сигнатура — Windows ARM64, Linux arm64 и macOS на Apple Silicon. Сигнатуры App проверены на сборках 2.40.0 для Windows, Linux и macOS обеих архитектур; выбирается архитектура самого бэкенда, а не операционной системы. Патч `ide` изменяет JavaScript и поэтому использует одну архитектурно-независимую сигнатуру на всех платформах. Патч `extension` повторно использует проверенные x64- и ARM64-гейты App, подтверждённые на бэкенде agy 1.5.30 (Windows x64 и macOS ARM64). Проверка запуска расширения и нативной подписи на macOS ещё требуется.
 >
-> В Linux автопоиск сканирует стандартные префиксы установки (`/opt`, `/usr/share`, `/usr/lib`, `~/.local/share`, `~/.local/bin`, каталог лаунчера `antigravity` и `antigravity-ide` из `PATH`). В macOS сканируются `.app`-бандлы в `/Applications` и `~/Applications` (бинарники лежат внутри `Contents/Resources/`); после патча подпись обновляется в порядке «изнутри наружу», а общий bundle подписывается только после всех выбранных targets. Для `extension` автопоиск сканирует каталог `~/.gemini/bin/` независимо от системного `PATH`. Для нестандартных путей укажите их вручную с помощью флагов командной строки (например, `--path-cli` или `--path-extension`). Перед патчем закройте приложения, чтобы избежать блокировок файлов. Управление аккаунтами и проверка квот (`accounts`) поддерживают сохранённые авторизации в Windows; macOS поддерживает изолированные desktop-профили. `accounts cli-app login` также работает в Linux и записывает файловый токен.
+> В Linux автопоиск сканирует стандартные префиксы установки (`/opt`, `/usr/share`, `/usr/lib`, `~/.local/share`, `~/.local/bin`, каталог лаунчера `antigravity` и `antigravity-ide` из `PATH`). В macOS сканируются `.app`-бандлы в `/Applications` и `~/Applications` (бинарники лежат внутри `Contents/Resources/`); после патча подпись обновляется в порядке «изнутри наружу», а общий bundle подписывается только после всех выбранных targets. Для `extension` автопоиск сканирует каталог `~/.gemini/bin/` независимо от системного `PATH`. Для нестандартных путей укажите их вручную с помощью флагов командной строки (например, `--path-cli` или `--path-extension`). Перед патчем закройте приложения, чтобы избежать блокировок файлов. Управление аккаунтами и проверка квот (`accounts`) поддерживают сохранённые авторизации в Windows; macOS поддерживает изолированные desktop-профили. `accounts cli-app login` работает в Windows, Linux и macOS (macOS Keychain пока не проверялся на живой macOS).
 
 > Автопоиск CLI отдаёт приоритет `agy` из `PATH`, даже если другая установка изменена позднее. Остальные пути используются как запасные; явно заданный `--path-cli` имеет приоритет над автопоиском.
 
@@ -140,7 +140,7 @@ cd eligibility-antigravity-patcher
 
 ## <a id="accounts"></a>👥 Менеджер профилей авторизации и мониторинг квот
 
-Позволяет работать с несколькими аккаунтами без повторного входа через браузер: в Windows — через сохранение и быстрое переключение сессий плюс мониторинг квот; в macOS — через создание независимых изолированных профилей desktop-приложения. Вход через Google, выполненный самим патчером (`login`, Windows и Linux), нужен для аккаунтов, которым отказывает встроенный вход приложений 2.40+.
+Позволяет работать с несколькими аккаунтами без повторного входа через браузер: в Windows — через сохранение и быстрое переключение сессий плюс мониторинг квот; в macOS — через создание независимых изолированных профилей desktop-приложения. Вход через Google, выполненный самим патчером (`login`, Windows, Linux и macOS), нужен для аккаунтов, которым отказывает встроенный вход приложений 2.40+.
 
 ### macOS: независимые профили desktop-приложения
 
@@ -178,13 +178,13 @@ python manager.py accounts app repair work     # Обновить профиль
 2. **Обновление по требованию (Windows):** Пункт **Refresh quotas** в главном меню обновляет данные квот для обеих областей. В macOS и Linux этот пункт скрыт, а дашборд поясняет, что мониторинг квот доступен только в Windows.
 3. **Управление через меню аккаунтов (Manage accounts):**
    - **Windows:** выбор области (**CLI + App + Extension** или **IDE**), просмотр таблицы квот и доступные действия (**Check usage / quota**, **Save current login as…**, **Switch to…**, **Rename…**, **Sign in with Google** для **CLI + App + Extension**, **Sign out locally**, **Remove…**).
-   - **macOS:** создание, запуск, просмотр списка и исправление (`repair`) изолированных desktop-профилей.
+   - **macOS:** вход через Google (**Sign in with Google (CLI + App + Extension)**), а также создание, запуск, просмотр списка и исправление (`repair`) изолированных desktop-профилей.
 
 ### Использование в командной строке (CLI)
 
 - **macOS (профили desktop):** `python manager.py accounts app <create|open|list|repair> [имя]`
 - **Windows (сессии и квоты):** `python manager.py accounts <cli-app|ide> <действие> [параметры]`
-- **Windows и Linux (вход):** `python manager.py accounts cli-app login [--no-browser] [--port <port>] [--timeout <seconds>]`
+- **Windows, Linux и macOS (вход):** `python manager.py accounts cli-app login [--no-browser] [--port <port>] [--timeout <seconds>]`
 
 > [!NOTE]
 > Область `cli-app` объединяет CLI, App и Extension, использующие общую авторизацию.
@@ -199,7 +199,7 @@ python manager.py accounts app repair work     # Обновить профиль
 | `rename <старое> <новое>` | `python manager.py accounts cli-app rename work personal` | Переименовать сохранённый профиль. |
 | `rm <имя>` | `python manager.py accounts cli-app rm work` | Удалить сохранённый профиль. |
 | `current` (или `who`) | `python manager.py accounts cli-app current` | Показать имя текущего активного профиля. |
-| `login` | `python manager.py accounts cli-app login` | Выполнить вход через Google вне приложения и сохранить классические учётные данные (Windows и Linux). См. [Вход через Google](#login). |
+| `login` | `python manager.py accounts cli-app login` | Выполнить вход через Google вне приложения и сохранить классические учётные данные (Windows, Linux и macOS). См. [Вход через Google](#login). |
 
 ### <a id="login"></a>Вход через Google из патчера
 
@@ -208,6 +208,7 @@ python manager.py accounts app repair work     # Обновить профиль
 | Платформа | Классические учётные данные, которые записывает `login` |
 | :--- | :--- |
 | Windows | Запись в Credential Manager `gemini:antigravity` (общая для CLI + App + Extension); слот и маркер единой сессии очищаются |
+| macOS | Запись в macOS Keychain (`service="gemini"`, `account="antigravity"`, формат `zalando/go-keyring` через `/usr/bin/security -i`); слот `antigravity-unified` и маркер единой сессии очищаются. При `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` пишется файл `~/.gemini/jetski-standalone-oauth-token` |
 | Linux | `~/.gemini/jetski-standalone-oauth-token` (права 0600) — файл, который сервер использует в SSH-сессиях или при `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` |
 
 ```bash
@@ -220,7 +221,7 @@ python manager.py accounts cli-app login --port 41769 --timeout 600
 > - Сначала закройте Antigravity (пока он запущен, токен кэшируется в памяти), после входа перезапустите его. Каждый target (`cli`, `app`, `extension`) нужно патчить отдельно.
 > - **Машины без браузера (SSH-remote):** запустите с `--no-browser`, откройте напечатанный URL в любом браузере, войдите и вставьте в приглашение адрес, на который перешёл браузер (`http://127.0.0.1:<port>/auth/callback?...`), или только код. Машина должна иметь доступ к `accounts.google.com` и `oauth2.googleapis.com`.
 > - Текущий вход заменяется: сохранённый профиль остаётся, несохранённый — нет. В Linux прежний файл токена и файлы единой сессии сохраняются как `*.agybak-<timestamp>`.
-> - Токены никогда не печатаются, только замаскированный e-mail. Сохраняемый формат — тот, который принимает App 2.41.1 в обоих слотах; CLI и расширение используют общую учётную запись Windows, но не тестировались. В Linux с рабочим столом читается keyring, а не файл; macOS не поддерживается.
+> - Токены никогда не печатаются, только замаскированный e-mail. Сохраняемый формат — тот, который принимает App 2.41.1 в обоих слотах; CLI и расширение используют общую учётную запись, но отдельно не тестировались. В Linux с рабочим столом читается keyring, а не файл; запись в macOS Keychain реализована по формату `zalando/go-keyring`, но проверка запуска на живой macOS ещё требуется.
 
 ---
 
@@ -279,7 +280,7 @@ Electron-приложение Antigravity App общается с локальн
 4. **Синхронизация и защита от перезаписи:** Перед применением нового профиля текущий активный профиль автоматически синхронизируется, чтобы сохранить любые ротированные ключи сессии.
 5. **Актуальные квоты:** Запрос клиента и схема ответа проверены в Windows x64 CLI 1.5.28 и App 2.39.0. Патчер обращается к endpoint Google `daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary` с заголовком `User-Agent` клиента `aidev_client`, используя только стандартную библиотеку и при необходимости обновляя истёкший OAuth-токен в памяти. Сохранённые снимки кредитов/статуса IDE не используются как актуальные квоты. Этот внутренний API может измениться; неподдерживаемые ответы обрабатываются без выдумывания значений квот.
 6. **Изоляция профилей macOS:** Для каждого профиля создаётся отдельная копия приложения со своим каталогом данных и файлом токена `~/.gemini/agy-profile-<hash>`. Helper-бинарники получают необходимые entitlements и локальную подпись.
-7. **Вход через Google (`login`):** Запрашивает классический набор scope, используемый `language_server` (включая `aicode` — без него `SignOutMissingAICodeScope` сбрасывает сохранённый токен) с PKCE и обратным вызовом на loopback, обменивает код на endpoint токенов Google через тот же транспорт без перенаправлений и со скрытием ошибок, что и клиент квот, и сохраняет `{"token": {access_token, token_type, refresh_token, expiry, expires_in}, "auth_method": "consumer", "id_token_email"}` — без флага `unified` и без `writer_id`. Слушатель обратного вызова проверяет `state` и не записывает строку запроса в журнал.
+7. **Вход через Google (`login`):** Запрашивает классический набор scope, используемый `language_server` (включая `aicode` — без него `SignOutMissingAICodeScope` сбрасывает сохранённый токен) с PKCE и обратным вызовом на loopback, обменивает код на endpoint токенов Google через тот же транспорт без перенаправлений и со скрытием ошибок, что и клиент квот, и сохраняет `{"token": {access_token, token_type, refresh_token, expiry, expires_in}, "auth_method": "consumer", "id_token_email"}` — без флага `unified` и без `writer_id`. В macOS запись выполняется через `/usr/bin/security -i` (по `stdin`, без передачи токена в аргументах процесса) с префиксом `go-keyring-base64:` из `zalando/go-keyring`, после чего очищаются слот `antigravity-unified` и маркер `~/.gemini/antigravity-unified-session`. Слушатель обратного вызова проверяет `state` и не записывает строку запроса в журнал.
 </details>
 
 <details>

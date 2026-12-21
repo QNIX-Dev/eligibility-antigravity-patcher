@@ -2106,6 +2106,7 @@ def ide_patch(path: str) -> bool:
 
 # Live logins remain opaque: CLI + App + Extension use Credential Manager; IDE uses state.vscdb.
 ACCT_PREFIX = "agy-manager:account:"
+CRED_SERVICE = "gemini"
 CRED_TARGET = "gemini:antigravity"
 CRED_USER = "antigravity"
 CRED_UNIFIED_TARGET = "gemini:antigravity-unified"
@@ -2575,6 +2576,49 @@ def _is_binary_running(path: str) -> bool:
                 return False
         except OSError as exc:
             return exc.errno == errno.ETXTBSY
+    if sys.platform == "darwin":
+        target = os.path.realpath(path)
+        candidates = {path, target}
+        try:
+            res = subprocess.run(
+                ["/bin/ps", "-axo", "pid=,comm="],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=5,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
+        if res.returncode != 0:
+            return False
+        proc_pidpath: Any = None
+        buf: Any = None
+        try:
+            import ctypes
+
+            lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+            proc_pidpath = lib.proc_pidpath
+            proc_pidpath.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
+            proc_pidpath.restype = ctypes.c_int
+            buf = ctypes.create_string_buffer(4096)
+        except (OSError, AttributeError):
+            proc_pidpath = None
+        for line in res.stdout.splitlines():
+            stripped = line.strip()
+            if not stripped:
+                continue
+            parts = stripped.split(None, 1)
+            pid_str = parts[0]
+            comm = parts[1].strip() if len(parts) > 1 else ""
+            if comm in candidates or (comm.startswith("/") and os.path.realpath(comm) == target):
+                return True
+            if proc_pidpath is not None and buf is not None and pid_str.isdigit():
+                length = proc_pidpath(int(pid_str), buf, 4096)
+                if length > 0:
+                    exe = os.fsdecode(buf.value)
+                    if exe in candidates or os.path.realpath(exe) == target:
+                        return True
+        return False
     return is_locked(path)
 
 
@@ -3799,12 +3843,21 @@ _LOGIN_TIMEOUT = 300
 # fileTokenStorage: used in SSH sessions, with AGY_CLI_FORCE_FILE_TOKEN_STORAGE or
 # after a keyring failure; the unified slot lives in suffixed siblings.
 _LOGIN_TOKEN_FILE = "jetski-standalone-oauth-token"
+# zalando/go-keyring on macOS stores secrets via `/usr/bin/security -i` with this
+# base64 prefix and enforces a 4095-byte line cap so `security -i` reads it whole.
+_MAC_SECURITY = "/usr/bin/security"
+_MAC_KEYRING_B64_PREFIX = "go-keyring-base64:"
+_MAC_SECURITY_LINE_MAX = 4095
+_MAC_SECURITY_ERR_NOT_FOUND = 44
 
 
 def _login_storage() -> str:
     """Return the classic credential store this machine can be signed into."""
     if os.name == "nt":
         return "credman"
+    if sys.platform == "darwin":
+        force_file = os.environ.get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "").strip().lower()
+        return "file" if force_file in ("1", "true", "yes") else "keychain"
     return "file" if sys.platform.startswith("linux") else ""
 
 
@@ -4061,6 +4114,57 @@ def _login_store_file(blob: bytes) -> str:
     return paths["token"]
 
 
+def _login_store_keychain(blob: bytes) -> str:
+    """Store the classic token in macOS Keychain using zalando/go-keyring's format."""
+    encoded = _MAC_KEYRING_B64_PREFIX + base64.b64encode(blob).decode("ascii")
+    command = (
+        f"add-generic-password -U -s {shlex.quote(CRED_SERVICE)} "
+        f"-a {shlex.quote(CRED_USER)} -w {shlex.quote(encoded)}\n"
+    )
+    if len(command.encode("utf-8")) > _MAC_SECURITY_LINE_MAX:
+        raise UsageError("credential is too large for macOS Keychain")
+    try:
+        result = subprocess.run(
+            [_MAC_SECURITY, "-i"],
+            input=command,
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=30,
+        )
+    except subprocess.TimeoutExpired:
+        raise UsageError(
+            "timed out writing to macOS Keychain; unlock your login keychain and retry"
+        ) from None
+    except OSError:
+        raise UsageError("could not run /usr/bin/security to write macOS Keychain") from None
+    if result.returncode != 0:
+        raise UsageError(
+            f"macOS Keychain rejected the credential (security exit {result.returncode}); "
+            "unlock your login keychain and retry"
+        )
+    try:
+        del_res = subprocess.run(
+            [_MAC_SECURITY, "delete-generic-password", "-s", CRED_SERVICE, "-a", CRED_UNIFIED_USER],
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=30,
+        )
+    except subprocess.TimeoutExpired:
+        raise UsageError("timed out clearing unified credential from macOS Keychain") from None
+    except OSError:
+        raise UsageError("could not run /usr/bin/security to clear unified credential") from None
+    if del_res.returncode != 0:
+        combined = (del_res.stdout or "") + (del_res.stderr or "")
+        if del_res.returncode != _MAC_SECURITY_ERR_NOT_FOUND and "could not be found" not in combined.lower():
+            raise UsageError(
+                f"could not clear unified credential from macOS Keychain (security exit {del_res.returncode})"
+            )
+    _set_unified_session_flag(False)
+    return f"macOS Keychain ({CRED_SERVICE}/{CRED_USER}, shared by CLI + App + Extension)"
+
+
 def acct_login(
     target_type: str,
     *,
@@ -4074,7 +4178,7 @@ def acct_login(
     """Sign in with Google outside the app and store the classic credential."""
     storage = _login_storage()
     if target_type != "cli-app" or not storage:
-        warn("login supports the CLI + App + Extension scope on Windows and Linux only")
+        warn("login supports the CLI + App + Extension scope on Windows, Linux and macOS only")
         return 2
     if not (0 <= port <= 65535):
         warn("port must be between 0 and 65535")
@@ -4198,6 +4302,8 @@ def acct_login(
             _sync_current_profile(target_type, current_account(target_type), "before login")
             _apply(target_type, {"cred": base64.b64encode(blob).decode()})
             where = "Windows Credential Manager (shared by CLI + App + Extension)"
+        elif storage == "keychain":
+            where = _login_store_keychain(blob)
         else:
             where = _login_store_file(blob)
     except (UsageError, OSError) as exc:
@@ -4206,7 +4312,7 @@ def acct_login(
     ok(f"signed in as {_login_mask(email)} - saved to {where}")
     if storage == "credman":
         info("keep this login with `accounts cli-app save <name>`")
-    else:
+    elif storage == "file":
         info("the server reads this file in SSH sessions or with AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1")
     info("(re)start Antigravity to use it")
     return 0
@@ -4219,12 +4325,15 @@ def run_accounts(
 ) -> int:
     if sys.platform == "darwin" and argv and argv[0] == "app":
         return run_desktop_accounts(argv[1:], overrides)
-    # 'login' also serves the file-based slot of a Linux SSH remote; the rest is Windows-only.
+    # 'login' also serves macOS Keychain and the file-based slot of a Linux SSH remote; the rest is Windows-only.
     if os.name != "nt" and not (
         len(argv) > 1 and argv[0].lower() == "cli-app" and argv[1].lower() in ("login", "signin")
     ):
         if sys.platform == "darwin":
-            warn("account management is Windows-only (use 'accounts app ...' for macOS desktop profiles)")
+            warn(
+                "account management is Windows-only "
+                "(use 'accounts app ...' for macOS desktop profiles, or 'accounts cli-app login' to sign in)"
+            )
         else:
             warn("account management is Windows-only (except 'accounts cli-app login')")
         return 2
@@ -5498,9 +5607,10 @@ def _accounts_menu(
             action = _tui_ask(
                 console,
                 questionary.select(
-                    "Desktop account profiles:",
+                    "macOS accounts & desktop profiles:",
                     style=qs,
                     choices=[
+                        questionary.Choice("Sign in with Google (CLI + App + Extension)", "login"),
                         questionary.Choice("List profiles", "list"),
                         questionary.Choice("Create isolated profile", "create"),
                         questionary.Choice("Open profile", "open"),
@@ -5511,6 +5621,20 @@ def _accounts_menu(
             )
             if action in (None, "back"):
                 return False
+            if action == "login":
+                import threading
+
+                cancel = threading.Event()
+                console.clear()
+                console.rule("[bold cyan]login[/]")
+                _tui_run_op(
+                    console,
+                    "Waiting for Google sign-in (Ctrl+C to cancel)…",
+                    lambda: acct_login("cli-app", prompt=False, overrides=overrides, cancel=cancel),
+                    on_cancel=cancel.set,
+                )
+                _tui_ask(console, questionary.press_any_key_to_continue("Enter to continue…", style=qs))
+                continue
             args = [action]
             if action != "list":
                 name = _tui_ask(

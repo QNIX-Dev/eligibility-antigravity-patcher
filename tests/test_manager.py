@@ -1641,6 +1641,113 @@ class AccountAndUsageTests(unittest.TestCase):
                   mock.patch("builtins.open", side_effect=PermissionError(errno.EACCES, "denied"))):
                 self.assertFalse(manager._is_binary_running(fake_bin))
 
+    def test_login_writes_keychain_slot_on_macos(self):
+        grant = {
+            "access_token": "fixture-access-new",
+            "refresh_token": "fixture-refresh-new",
+            "id_token": self._jwt({"email": "someone@example.com", "email_verified": True}),
+        }
+        with (mock.patch.object(manager.os, "name", "posix"),
+              mock.patch.object(manager.sys, "platform", "darwin"),
+              mock.patch.dict(manager.os.environ, {}, clear=True)):
+            self.assertEqual(manager._login_storage(), "keychain")
+            manager.os.environ["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] = "1"
+            self.assertEqual(manager._login_storage(), "file")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            flag = os.path.join(tmp, "antigravity-unified-session")
+            for del_rc, del_err in ((0, ""), (44, "security: The specified item could not be found in the keychain.")):
+                with self.subTest(delete_returncode=del_rc):
+                    _write(flag, b"")
+                    calls: list[tuple[list[str], str | None]] = []
+
+                    def fake_run(cmd, **kwargs):
+                        calls.append((list(cmd), kwargs.get("input")))
+                        if cmd[:2] == [manager._MAC_SECURITY, "-i"]:
+                            return manager.subprocess.CompletedProcess(cmd, 0, "", "")
+                        return manager.subprocess.CompletedProcess(cmd, del_rc, "", del_err)
+
+                    out = io.StringIO()
+                    with (mock.patch.object(manager.os, "name", "posix"),
+                          mock.patch.object(manager.sys, "platform", "darwin"),
+                          mock.patch.dict(manager.os.environ, {}, clear=True),
+                          mock.patch.object(manager, "_unified_session_flag_path", return_value=flag),
+                          mock.patch.object(manager, "_accounts_busy", return_value=[]),
+                          mock.patch.object(manager, "_LoginCallback", self._login_callback(("4/fixture-code", None))),
+                          mock.patch.object(manager, "_usage_post", self._login_post(grant)),
+                          mock.patch.object(manager.subprocess, "run", side_effect=fake_run),
+                          mock.patch("webbrowser.open"),
+                          contextlib.redirect_stdout(out)):
+                        self.assertEqual(manager.run_accounts(["cli-app", "login"]), 0)
+
+                    self.assertEqual(len(calls), 2)
+                    self.assertEqual(calls[0][0], [manager._MAC_SECURITY, "-i"])
+                    line = calls[0][1]
+                    self.assertIsNotNone(line)
+                    self.assertTrue(line.endswith("\n"))
+                    parts = line.strip().split()
+                    self.assertEqual(
+                        parts[:6],
+                        ["add-generic-password", "-U", "-s", manager.CRED_SERVICE, "-a", manager.CRED_USER],
+                    )
+                    self.assertEqual(parts[6], "-w")
+                    self.assertTrue(parts[7].startswith(manager._MAC_KEYRING_B64_PREFIX))
+                    stored = json.loads(base64.b64decode(parts[7][len(manager._MAC_KEYRING_B64_PREFIX):]))
+                    self.assertEqual((stored["auth_method"], stored["id_token_email"], "unified" in stored),
+                                     ("consumer", "someone@example.com", False))
+                    self.assertEqual(stored["token"]["refresh_token"], "fixture-refresh-new")
+                    self.assertEqual(
+                        calls[1][0],
+                        [manager._MAC_SECURITY, "delete-generic-password",
+                         "-s", manager.CRED_SERVICE, "-a", manager.CRED_UNIFIED_USER],
+                    )
+                    self.assertFalse(os.path.exists(flag))
+                    text = out.getvalue()
+                    self.assertIn("macOS Keychain", text)
+                    self.assertIn("so***@example.com", text)
+                    for secret in ("fixture-access-new", "fixture-refresh-new", "fixture-code"):
+                        self.assertNotIn(secret, text)
+
+            # Error paths: oversized payload, write failure, unexpected delete failure; never leak stderr/secrets.
+            with mock.patch.object(manager.subprocess, "run") as run_mock:
+                with self.assertRaises(manager.UsageError):
+                    manager._login_store_keychain(b"x" * 3500)
+                run_mock.assert_not_called()
+
+            for label, side_effect in (
+                ("add failed", [manager.subprocess.CompletedProcess([], 36, "", "secret-leak-marker")]),
+                ("delete failed", [
+                    manager.subprocess.CompletedProcess([], 0, "", ""),
+                    manager.subprocess.CompletedProcess([], 36, "", "secret-leak-marker"),
+                ]),
+                ("security missing", OSError("missing")),
+            ):
+                with self.subTest(error=label):
+                    _write(flag, b"")
+                    with (mock.patch.object(manager, "_unified_session_flag_path", return_value=flag),
+                          mock.patch.object(manager.subprocess, "run", side_effect=side_effect)):
+                        with self.assertRaises(manager.UsageError) as ctx:
+                            manager._login_store_keychain(b'{"token":{"refresh_token":"secret-leak-marker"}}')
+                    self.assertNotIn("secret-leak-marker", str(ctx.exception))
+                    self.assertTrue(os.path.exists(flag))
+
+            # macOS busy detection matches running path via ps without falling back to write-lock probing.
+            fake_bin = os.path.join(tmp, "language_server")
+            _write(fake_bin, b"bin")
+            real_bin = os.path.realpath(fake_bin)
+            for ps_out, ps_rc, expected in (
+                (f"  123 {real_bin}\n  456 /usr/bin/other\n", 0, True),
+                ("  456 /usr/bin/other\n", 0, False),
+                ("", 1, False),
+            ):
+                with (self.subTest(ps_rc=ps_rc, expected=expected),
+                      mock.patch.object(manager.os, "name", "posix"),
+                      mock.patch.object(manager.sys, "platform", "darwin"),
+                      mock.patch.object(manager.subprocess, "run",
+                                        return_value=manager.subprocess.CompletedProcess([], ps_rc, ps_out, "")),
+                      mock.patch.object(manager, "is_locked", side_effect=AssertionError("must not probe lock"))):
+                    self.assertEqual(manager._is_binary_running(fake_bin), expected)
+
     def test_quota_schema_deduplication_and_platform_guard(self):
         for resp in (self._aicode_summary(), self._summary(), {"response": self._summary()}):
             groups = manager._parse_usage(resp)
