@@ -186,7 +186,7 @@ def _files_equal(first: str, second: str) -> bool:
 def _unique_binary_gates() -> tuple[MultiGate, ...]:
     seen: set[tuple[Any, ...]] = set()
     unique: list[MultiGate] = []
-    for gate in (CLI_GATE, APP_GATE, EXTENSION_GATE, UNIFIED_LOGIN_GATE):
+    for gate in (CLI_GATE, APP_GATE, EXTENSION_GATE, UNIFIED_LOGIN_GATE, CLI_UNIFIED_LOGIN_GATE):
         key = gate.gates
         if key not in seen:
             seen.add(key)
@@ -238,7 +238,7 @@ def _binary_backup_matches(path: str, bak: str) -> bool:
                 if current_offset != offset or current_gate != matched_gate:
                     return False
                 if current_state == "patched":
-                    replacements.append((offset, matched_gate.fix))
+                    replacements.extend(_spec_edits(offset, matched_gate))
         if not replacements:
             return False
         pos = 0
@@ -725,11 +725,17 @@ def _unique_match(
 
 
 class PatchSpec(NamedTuple):
-    """Concrete byte replacement resolved for one binary gate match."""
+    """Concrete byte replacement(s) resolved for one binary gate match."""
 
     fix: bytes
     desc: str
     arch: str | None = None
+    edits: tuple[tuple[int, bytes], ...] = ()
+
+
+def _spec_edits(offset: int, spec: Gate | PatchSpec) -> tuple[tuple[int, bytes], ...]:
+    edits = getattr(spec, "edits", ())
+    return edits if edits else ((offset, spec.fix),)
 
 
 class _BinaryLayout(NamedTuple):
@@ -1203,7 +1209,7 @@ class _GoPclntab:
 
 GoScanFunc = Callable[
     [bytes | mmap.mmap, _GoPclntab, RangeList],
-    tuple[str, int, bytes],
+    tuple[str, int, bytes | tuple[tuple[int, bytes], ...]],
 ]
 
 
@@ -1237,6 +1243,9 @@ class GoGate:
             raise SignatureNotFound("gopclntab not found (unsupported binary?)")
         search_ranges = ranges or ((0, len(data)),)
         kind, offset, fix = self.scanner(data, pcln, search_ranges)
+        if isinstance(fix, tuple):
+            desc = f"{self.desc} ({len(fix)} sites)" if self.desc else f"{len(fix)} sites"
+            return kind, offset, PatchSpec(b"", desc, self.arch, edits=fix)
         return kind, offset, PatchSpec(fix, self.desc, self.arch)
 
 
@@ -1469,11 +1478,14 @@ def _resolve_gate_plan(
             plan.append(opt_gate.resolve(data, ranges, arch, pcln_cache=pcln_cache))
         except OptionalGateAbsent:
             continue
-    for idx, (_, off_a, spec_a) in enumerate(plan):
-        end_a = off_a + len(spec_a.fix)
-        for _, off_b, spec_b in plan[idx + 1:]:
-            if off_a < off_b + len(spec_b.fix) and off_b < end_a:
-                raise SignatureAmbiguous("overlapping gate patch ranges")
+    all_edits = sorted(
+        (edit_off, edit_off + len(edit_fix))
+        for _, off, spec in plan
+        for edit_off, edit_fix in _spec_edits(off, spec)
+    )
+    for (_, end_a), (off_b, _) in zip(all_edits, all_edits[1:]):
+        if off_b < end_a:
+            raise SignatureAmbiguous("overlapping gate patch ranges")
     return plan
 
 
@@ -1572,8 +1584,9 @@ def _gate_write(
                 if writable == path:
                     write_started = True
                 for offset, spec in pending:
-                    file_obj.seek(offset)
-                    file_obj.write(spec.fix)
+                    for edit_offset, edit_fix in _spec_edits(offset, spec):
+                        file_obj.seek(edit_offset)
+                        file_obj.write(edit_fix)
                 _fsync_file(file_obj)
             if writable != path:
                 with mapped(writable) as data:
@@ -1620,10 +1633,13 @@ _CLI_HANDLE_AUTH_SYMBOL = b"backend.(*ServerBackend).handleAuthResult.func1\0"
 _CLI_INELIGIBLE_SYMBOL = b"backend.IneligibilityFromResult\0"
 _VALIDATOR_SYMBOL = b"authclient.(*PersonalAuthValidator).Validate\0"
 _UNIFIED_LOGIN_SYMBOL = b"authclient.unifiedLoginEnabled\0"
+_CLI_ENV_ISON_SYMBOL = b"env.IsOnOrDefault\0"
 _OS_GETENV_SYMBOL = b"os.Getenv\0"
 _STRINGS_TRIM_SYMBOL = b"strings.TrimSpace\0"
 _STRINGS_LOWER_SYMBOL = b"strings.ToLower\0"
 _UNIFIED_LOGIN_ENV = b"AGY_UNIFIED_LOGIN"
+_ARM64_CLI_DEFAULT_TRUE = (0xB24003E2, 0x320003E2, 0xD2800022, 0x52800022)
+_ARM64_CLI_DEFAULT_FALSE = 0xAA1F03E2
 
 # x64 register numbers usable directly in [reg+disp8] without SIB/disp0 special cases.
 _X64_BASE_REGS = (0, 1, 2, 3, 6, 7, 8, 9, 10, 11, 14, 15)
@@ -2176,6 +2192,215 @@ UNIFIED_LOGIN_GATE_ARM64 = GoGate(
     arch="arm64",
 )
 UNIFIED_LOGIN_GATE = MultiGate(UNIFIED_LOGIN_GATE_X64, UNIFIED_LOGIN_GATE_ARM64)
+
+
+def _find_literal_vas(
+    data: bytes | mmap.mmap, pcln: _GoPclntab, literal: bytes
+) -> set[int]:
+    vas: set[int] = set()
+    pos = 0
+    while True:
+        idx = data.find(literal, pos)
+        if idx == -1:
+            break
+        va = pcln.layout.foff_to_va(idx)
+        if va is not None:
+            vas.add(va)
+        pos = idx + 1
+    return vas
+
+
+def _optional_func_bounds(
+    pcln: _GoPclntab, symbol: bytes, ranges: RangeList
+) -> tuple[int, int] | None:
+    try:
+        return pcln.find_function(symbol, ranges)
+    except GoSymbolNotFound:
+        return None
+
+
+def _finalize_multi_site_scan(
+    matches: Sequence[tuple[str, int, bytes]],
+    absent_msg: str,
+    mixed_msg: str,
+) -> tuple[str, int, tuple[tuple[int, bytes], ...]]:
+    if not matches:
+        raise OptionalGateAbsent(absent_msg)
+    states = {state for state, _, _ in matches}
+    if len(states) > 1:
+        raise SignatureAmbiguous(mixed_msg)
+    edits = tuple(sorted((offset, fix) for _, offset, fix in matches))
+    return next(iter(states)), edits[0][0], edits
+
+
+def _scan_cli_unified_login_x64(
+    data: bytes | mmap.mmap, pcln: _GoPclntab, ranges: RangeList
+) -> tuple[str, int, tuple[tuple[int, bytes], ...]]:
+    """Flip every CLI env.IsOnOrDefault("AGY_UNIFIED_LOGIN", true) default to false (x64).
+
+    Matches: lea rax,[rip+AGY_UNIFIED_LOGIN] ; mov ebx,17 ; mov ecx,(1|0) ;
+    [nop*] ; call env.IsOnOrDefault -> rewrites mov ecx,1 to mov ecx,0.
+    """
+    try:
+        ison_off, _ = pcln.find_function(_CLI_ENV_ISON_SYMBOL, ranges)
+    except GoSymbolNotFound:
+        raise OptionalGateAbsent("cli/env.IsOnOrDefault not present") from None
+    agy_vas = _find_literal_vas(data, pcln, _UNIFIED_LOGIN_ENV)
+    if not agy_vas:
+        raise OptionalGateAbsent("AGY_UNIFIED_LOGIN literal not present")
+    ul_bounds = _optional_func_bounds(pcln, _UNIFIED_LOGIN_SYMBOL, ranges)
+    needle = struct.pack("<BI", 0xBB, len(_UNIFIED_LOGIN_ENV))
+    fix = b"\xb9\x00\x00\x00\x00"  # mov ecx, 0
+    matches: list[tuple[str, int, bytes]] = []
+    for r_start, r_end in ranges:
+        pos = r_start
+        while True:
+            idx = data.find(needle, pos, r_end)
+            if idx == -1:
+                break
+            pos = idx + 1
+            if idx < r_start + 7 or data[idx - 7:idx - 4] != b"\x48\x8d\x05":
+                continue
+            p0 = idx - 7
+            va = pcln.layout.foff_to_va(p0)
+            if va is None:
+                continue
+            target_va = va + 7 + struct.unpack_from("<i", data, p0 + 3)[0]
+            if target_va not in agy_vas:
+                continue
+            if ul_bounds and ul_bounds[0] <= p0 < ul_bounds[1]:
+                continue
+            snip = bytes(data[p0 + 12:min(r_end, p0 + 40)])
+            if len(snip) >= 10 and snip[0] == 0xB9 and snip[1] in (0, 1) and snip[2:5] == b"\x00\x00\x00":
+                cpos = _skip_x64_nops(snip, 5)
+                if cpos + 5 <= len(snip) and snip[cpos] == 0xE8:
+                    dst = p0 + 12 + cpos + 5 + struct.unpack_from("<i", snip, cpos + 1)[0]
+                    if dst == ison_off:
+                        state = "unpatched" if snip[1] == 1 else "patched"
+                        matches.append((state, p0 + 12, fix))
+                        continue
+            # If this still calls env.IsOnOrDefault with an unrecognized defaultVal load, abort safely.
+            for k in range(len(snip) - 4):
+                if snip[k] == 0xE8:
+                    dst = p0 + 12 + k + 5 + struct.unpack_from("<i", snip, k + 1)[0]
+                    if dst == ison_off:
+                        raise SignatureNotFound("CLI unified-login x64 defaultVal encoding mismatch")
+    return _finalize_multi_site_scan(
+        matches,
+        "no CLI AGY_UNIFIED_LOGIN call sites found",
+        "mixed patched and unpatched CLI AGY_UNIFIED_LOGIN sites",
+    )
+
+
+def _is_arm64_control_flow(ins: int) -> bool:
+    return (
+        (ins & 0x7C000000) == 0x14000000      # b / bl
+        or (ins & 0xFF000010) == 0x54000000   # b.cond
+        or (ins & 0x7E000000) in (0x34000000, 0x36000000)  # cbz/cbnz/tbz/tbnz
+        or (ins & 0xFE1F0000) == 0xD61F0000   # br / blr / ret
+    )
+
+
+def _scan_cli_unified_login_arm64(
+    data: bytes | mmap.mmap, pcln: _GoPclntab, ranges: RangeList
+) -> tuple[str, int, tuple[tuple[int, bytes], ...]]:
+    """Flip every CLI env.IsOnOrDefault("AGY_UNIFIED_LOGIN", true) default to false (arm64).
+
+    Matches: adrp/add x0,AGY_UNIFIED_LOGIN ; movz x1/w1,#17 ; (orr/movz x2/w2,#1 | mov x2,xzr) ;
+    bl env.IsOnOrDefault -> rewrites defaultVal load to mov x2,xzr (0xAA1F03E2).
+    """
+    try:
+        ison_off, _ = pcln.find_function(_CLI_ENV_ISON_SYMBOL, ranges)
+    except GoSymbolNotFound:
+        raise OptionalGateAbsent("cli/env.IsOnOrDefault not present") from None
+    agy_vas = _find_literal_vas(data, pcln, _UNIFIED_LOGIN_ENV)
+    if not agy_vas:
+        raise OptionalGateAbsent("AGY_UNIFIED_LOGIN literal not present")
+    ul_bounds = _optional_func_bounds(pcln, _UNIFIED_LOGIN_SYMBOL, ranges)
+    len_needles = (
+        struct.pack("<I", 0xD2800001 | (len(_UNIFIED_LOGIN_ENV) << 5)),  # movz x1, #17
+        struct.pack("<I", 0x52800001 | (len(_UNIFIED_LOGIN_ENV) << 5)),  # movz w1, #17
+    )
+    fix = struct.pack("<I", _ARM64_CLI_DEFAULT_FALSE)
+    matches: list[tuple[str, int, bytes]] = []
+    seen_bl: set[int] = set()
+    for r_start, r_end in ranges:
+        candidates: list[int] = []
+        for needle in len_needles:
+            pos = r_start
+            while True:
+                idx = data.find(needle, pos, r_end)
+                if idx == -1:
+                    break
+                if (idx - r_start) % 4 == 0:
+                    candidates.append(idx)
+                pos = idx + 1
+        for idx in sorted(set(candidates)):
+            if ul_bounds and ul_bounds[0] <= idx < ul_bounds[1]:
+                continue
+            bl_pos: int | None = None
+            for pos in range(idx + 4, min(r_end - 3, idx + 28), 4):
+                ins = struct.unpack_from("<I", data, pos)[0]
+                if (ins & 0xFC000000) == 0x94000000:  # bl target
+                    dst = pos + _sign_extend(ins & 0x03FFFFFF, 26) * 4
+                    if dst == ison_off:
+                        bl_pos = pos
+                    break
+                if _is_arm64_control_flow(ins):
+                    break
+            if bl_pos is None or bl_pos in seen_bl:
+                continue
+            bb_start = idx
+            for pos in range(idx - 4, max(r_start, idx - 24) - 1, -4):
+                if _is_arm64_control_flow(struct.unpack_from("<I", data, pos)[0]):
+                    break
+                bb_start = pos
+            adrp_pages: dict[int, int] = {}
+            x0_is_agy = False
+            def_hits: list[tuple[str, int]] = []
+            for pos in range(bb_start, bl_pos, 4):
+                ins = struct.unpack_from("<I", data, pos)[0]
+                if (ins & 0x9F000000) == 0x90000000:  # adrp xRd, page
+                    va = pcln.layout.foff_to_va(pos)
+                    if va is not None:
+                        rd = ins & 0x1F
+                        imm = (((ins >> 5) & 0x7FFFF) << 2) | ((ins >> 29) & 0x3)
+                        if imm & (1 << 20):
+                            imm -= 1 << 21
+                        adrp_pages[rd] = (va & ~0xFFF) + (imm << 12)
+                elif (ins & 0xFFC0001F) == 0x91000000:  # add x0, xRn, #imm12
+                    rn = (ins >> 5) & 0x1F
+                    if rn in adrp_pages and (adrp_pages[rn] + ((ins >> 10) & 0xFFF)) in agy_vas:
+                        x0_is_agy = True
+                if ins in _ARM64_CLI_DEFAULT_TRUE:
+                    def_hits.append(("unpatched", pos))
+                elif ins == _ARM64_CLI_DEFAULT_FALSE:
+                    def_hits.append(("patched", pos))
+            if not x0_is_agy:
+                continue
+            seen_bl.add(bl_pos)
+            if len(def_hits) != 1:
+                raise SignatureNotFound("CLI unified-login arm64 defaultVal encoding mismatch")
+            state, def_pos = def_hits[0]
+            matches.append((state, def_pos, fix))
+    return _finalize_multi_site_scan(
+        matches,
+        "no CLI AGY_UNIFIED_LOGIN call sites found",
+        "mixed patched and unpatched CLI AGY_UNIFIED_LOGIN sites",
+    )
+
+
+CLI_UNIFIED_LOGIN_GATE_X64 = GoGate(
+    _scan_cli_unified_login_x64,
+    desc="CLI AGY_UNIFIED_LOGIN=false (x64)",
+    arch="x64",
+)
+CLI_UNIFIED_LOGIN_GATE_ARM64 = GoGate(
+    _scan_cli_unified_login_arm64,
+    desc="CLI AGY_UNIFIED_LOGIN=false (arm64)",
+    arch="arm64",
+)
+CLI_UNIFIED_LOGIN_GATE = MultiGate(CLI_UNIFIED_LOGIN_GATE_X64, CLI_UNIFIED_LOGIN_GATE_ARM64)
 
 
 def extension_default_paths() -> list[str]:
@@ -4028,9 +4253,13 @@ _LOGIN_SCOPES = (
     _USAGE_AICODE_SCOPE,
 )
 _LOGIN_TIMEOUT = 300
-# fileTokenStorage: used in SSH sessions, with AGY_CLI_FORCE_FILE_TOKEN_STORAGE or
-# after a keyring failure; the unified slot lives in suffixed siblings.
+# fileTokenStorage: used in SSH sessions, without a keyring, with
+# AGY_CLI_FORCE_FILE_TOKEN_STORAGE, or after a keyring failure. App/Extension
+# (codeassistclient.DefaultTokenFilePath) and CLI 1.6+ (auth.NewCLITokenStorage)
+# read separate classic token files; unified slots live in suffixed siblings.
 _LOGIN_TOKEN_FILE = "jetski-standalone-oauth-token"
+_LOGIN_CLI_DIR = "antigravity-cli"
+_LOGIN_CLI_TOKEN_FILE = "antigravity-oauth-token"
 # zalando/go-keyring on macOS stores secrets via `/usr/bin/security -i` with this
 # base64 prefix and enforces a 4095-byte line cap so `security -i` reads it whole.
 _MAC_SECURITY = "/usr/bin/security"
@@ -4049,9 +4278,16 @@ def _login_storage() -> str:
     return "file" if sys.platform.startswith("linux") else ""
 
 
-def _login_paths() -> dict[str, str]:
-    base = os.path.join(os.path.expanduser("~"), ".gemini", _LOGIN_TOKEN_FILE)
+def _login_file_slot(base: str) -> dict[str, str]:
     return {"token": base, "unified": base + "-unified", "flag": base + "-unified-session"}
+
+
+def _login_paths() -> tuple[dict[str, str], ...]:
+    gemini_dir = os.path.join(os.path.expanduser("~"), ".gemini")
+    return (
+        _login_file_slot(os.path.join(gemini_dir, _LOGIN_TOKEN_FILE)),
+        _login_file_slot(os.path.join(gemini_dir, _LOGIN_CLI_DIR, _LOGIN_CLI_TOKEN_FILE)),
+    )
 
 
 def _login_auth_url(redirect_uri: str, state: str, challenge: str) -> str:
@@ -4275,31 +4511,45 @@ def _unique_backup_path(path: str, stamp: str) -> str:
 
 
 def _login_store_file(blob: bytes) -> str:
-    """Replace the file-based classic token; whatever was there stays as .agybak copies."""
-    paths = _login_paths()
-    folder = os.path.dirname(paths["token"])
-    os.makedirs(folder, mode=0o700, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=f".{_LOGIN_TOKEN_FILE}-", suffix=".tmp", dir=folder)
+    """Replace file-based classic tokens for App/Extension and CLI; keep .agybak copies."""
+    slots = _login_paths()
+    staged: list[tuple[dict[str, str], str]] = []
     try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(blob)
-            handle.flush()
-            os.fsync(handle.fileno())
-        if os.name != "nt":
-            os.chmod(tmp, 0o600)
+        for paths in slots:
+            folder = os.path.dirname(paths["token"])
+            os.makedirs(folder, mode=0o700, exist_ok=True)
+            prefix = f".{os.path.basename(paths['token'])}-"
+            fd, tmp = tempfile.mkstemp(prefix=prefix, suffix=".tmp", dir=folder)
+            try:
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(blob)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                if os.name != "nt":
+                    os.chmod(tmp, 0o600)
+            except BaseException:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
+            staged.append((paths, tmp))
         stamp = time.strftime("%Y%m%d-%H%M%S")
-        for path in paths.values():
-            if os.path.lexists(path):
-                os.replace(path, _unique_backup_path(path, stamp))
-        os.replace(tmp, paths["token"])
+        for paths, tmp in staged:
+            for path in paths.values():
+                if os.path.lexists(path):
+                    os.replace(path, _unique_backup_path(path, stamp))
+            os.replace(tmp, paths["token"])
     except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
+        for _, tmp in staged:
+            if os.path.lexists(tmp):
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
         raise
     _set_unified_session_flag(False)
-    return paths["token"]
+    return " and ".join(paths["token"] for paths in slots)
 
 
 def _login_store_keychain(blob: bytes) -> str:
@@ -4501,7 +4751,7 @@ def acct_login(
     if storage == "credman":
         info("keep this login with `accounts cli-app save <name>`")
     elif storage == "file":
-        info("the server reads this file in SSH sessions or with AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1")
+        info("CLI/App read these files in SSH sessions, without a keyring, or with AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1")
     info("(re)start Antigravity to use it")
     return 0
 
@@ -4581,10 +4831,10 @@ SPEC: dict[str, dict[str, Any]] = {
         "name": "Antigravity CLI",
         "find": cli_default_paths,
         "status": functools.partial(
-            gate_status, gate=CLI_GATE, optional_gates=(UNIFIED_LOGIN_GATE,)
+            gate_status, gate=CLI_GATE, optional_gates=(UNIFIED_LOGIN_GATE, CLI_UNIFIED_LOGIN_GATE)
         ),
         "patch": functools.partial(
-            gate_patch, gate=CLI_GATE, app="CLI", optional_gates=(UNIFIED_LOGIN_GATE,)
+            gate_patch, gate=CLI_GATE, app="CLI", optional_gates=(UNIFIED_LOGIN_GATE, CLI_UNIFIED_LOGIN_GATE)
         ),
     },
     "app": {

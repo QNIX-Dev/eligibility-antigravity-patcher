@@ -124,9 +124,9 @@ cd eligibility-antigravity-patcher
 
 `agy-manager` закрывает это сразу на двух уровнях:
 
-1. **Дополнительный бинарный патч (основной способ):** для `cli`, `app` и `extension` (x64 и arm64) патчер теперь автоматически применяет второй гейт, отключающий `authclient.unifiedLoginEnabled`. После этого штатный вход внутри приложения снова идёт по классическому OAuth-потоку, который проходит через пропатченный гейт доступности.
-   - Если вы уже патчили приложение старой версией `agy-manager`, просто обновите репозиторий (`git pull`) и повторно выполните `python manager.py patch` — менеджер увидит непатченный второй гейт и аккуратно допатчит только его, сохранив исходный `.agybak`.
-   - На старых сборках без `authclient.unifiedLoginEnabled` второй гейт безопасно пропускается.
+1. **Дополнительный бинарный патч (основной способ):** для `cli`, `app` и `extension` (x64 и arm64) патчер автоматически отключает unified-логин: в `app`/`extension`/`cli` — функцию `authclient.unifiedLoginEnabled`, а в `cli` дополнительно переводит все заинлайненные вызовы `cli/env/env.IsOnOrDefault("AGY_UNIFIED_LOGIN", true)` в `default=false`. После этого штатный вход внутри всех клиентов снова идёт по классическому OAuth-потоку, который проходит через пропатченный гейт доступности (при этом явный `AGY_UNIFIED_LOGIN=1` сохраняет работоспособность).
+   - Если вы уже патчили приложение старой версией `agy-manager`, просто обновите репозиторий (`git pull`) и повторно выполните `python manager.py patch` — менеджер увидит недостающие гейты и аккуратно допатчит только их, сохранив исходный `.agybak`.
+   - На старых сборках без соответствующих символов дополнительные гейты безопасно пропускаются.
 2. **Внешний контур авторизации (запасной способ):** команда [`python manager.py accounts cli-app login`](#login) (и пункт **Sign in with Google** в TUI) выполняет классический OAuth-вход напрямую из `manager.py` и записывает токен в классический слот ОС. Это страховка на случай, если Google в будущих версиях полностью удалит классический поток из встроенного входа, а также готовое решение для SSH/headless-машин.
 
 ### Поддерживаемые приложения
@@ -221,8 +221,8 @@ python manager.py accounts app repair work     # Обновить профиль
 | Платформа | Классические учётные данные, которые записывает `login` |
 | :--- | :--- |
 | Windows | Запись в Credential Manager `gemini:antigravity` (общая для CLI + App + Extension); слот и маркер единой сессии очищаются |
-| macOS | Запись в macOS Keychain (`service="gemini"`, `account="antigravity"`, формат `zalando/go-keyring` через `/usr/bin/security -i`); слот `antigravity-unified` и маркер единой сессии очищаются. При `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` пишется файл `~/.gemini/jetski-standalone-oauth-token` |
-| Linux | `~/.gemini/jetski-standalone-oauth-token` (права 0600) — файл, который сервер использует в SSH-сессиях или при `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` |
+| macOS | Запись в macOS Keychain (`service="gemini"`, `account="antigravity"`, формат `zalando/go-keyring` через `/usr/bin/security -i`); слот `antigravity-unified` и маркер единой сессии очищаются. При `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` пишутся оба файловых слота: `~/.gemini/jetski-standalone-oauth-token` (App / Extension) и `~/.gemini/antigravity-cli/antigravity-oauth-token` (CLI) |
+| Linux | Оба классических файловых слота (права 0600): `~/.gemini/jetski-standalone-oauth-token` (App / Extension / `language_server`) и `~/.gemini/antigravity-cli/antigravity-oauth-token` (CLI `agy` 1.6+); прежние файлы и маркеры единой сессии в обоих каталогах сохраняются как `*.agybak-<timestamp>` |
 
 ```bash
 python manager.py accounts cli-app login                 # открывает браузер
@@ -249,7 +249,7 @@ CLI проверяет при запуске поле `hasValidAuth` (байт �
 2. При нулевом `hasValidAuth` выполнение без патча проваливается дальше и печатает ошибку. Патч заменяет `cmp byte ptr [reg+8],0` на `test reg,reg` (+`NOP`): так как `reg` здесь гарантированно не равен нулю, переход `jne` всегда уводит выполнение в ветку «eligible».
 3. В результате локальный гейт всегда выбирает ветку `eligible` как при первом входе, так и при последующих запусках CLI; серверный ответ и глобальная конфигурация продукта не изменяются.
 4. **Сборки arm64** (Windows, Linux и macOS) находят тот же гейт внутри `handleAuthResult.func1` через `gopclntab`: `cbz xB,eligible` → `ldrb wF,[xB,#8]` → `tbnz wF,#0,eligible` → `[mov x0,xB]` → `bl IneligibilityFromResult` (с проверкой совпадения цели `cbz`/`tbnz` и точного адреса `bl`). Патч заменяет загрузку флага на `mov wF,#1` под выделенный компилятором регистр, поэтому существующий `tbnz` всегда выбирает ветку «eligible». Проверено на CLI 1.5.30 для Windows, Linux (glibc и musl) и macOS ARM64, а также на CLI 1.5.32 для macOS ARM64; `MultiGate` автоматически выбирает x64- или arm64-сканер.
-5. **Отключение unified-логина (`authclient.unifiedLoginEnabled`):** В сборках, содержащих `authclient.unifiedLoginEnabled`, патчер дополнительно находит эту функцию через `gopclntab`, проверяет загрузку литерала `AGY_UNIFIED_LOGIN` и цепочку вызовов `os.Getenv` → `strings.TrimSpace` → `strings.ToLower`, и переписывает пролог проверки стека на немедленный возврат `false` (`xor eax,eax ; ret ; nop` на x64, `mov w0,#0 ; ret` на arm64). В старых сборках без этого символа второй гейт безопасно пропускается; если символ есть, но структура не распознана — патч безопасно отменяется.
+5. **Отключение unified-логина (`authclient.unifiedLoginEnabled` и `cli/env/env.IsOnOrDefault`):** В сборках, содержащих `authclient.unifiedLoginEnabled`, патчер находит эту функцию через `gopclntab`, проверяет загрузку литерала `AGY_UNIFIED_LOGIN` и цепочку вызовов `os.Getenv` → `strings.TrimSpace` → `strings.ToLower`, и переписывает пролог проверки стека на немедленный возврат `false` (`xor eax,eax ; ret ; nop` на x64, `mov w0,#0 ; ret` на arm64). В сборках CLI 1.6+ патчер дополнительно находит `cli/env/env.IsOnOrDefault` через `gopclntab`, верифицирует все вызовы с литералом `AGY_UNIFIED_LOGIN` длиной 17 байт (не затрагивая другие флаги вроде `AGY_ENABLE_SHARED_SERVER` или `AGY_CLI_HIDE_LOGO`) и меняет константу `defaultVal` с `true` на `false` (`mov ecx, 1` → `mov ecx, 0` на x64; `orr/movz x2/w2, #1` → `mov x2, xzr` на arm64), не сдвигая адреса вызовов и таблицы GC. Проверено на живом CLI 1.6.1 (47 точек) и сборках Go для x64 и arm64. В старых сборках без этих символов дополнительные гейты безопасно пропускаются; при смешанном состоянии или нераспознанном вызове патч безопасно отменяется.
 </details>
 
 <details>

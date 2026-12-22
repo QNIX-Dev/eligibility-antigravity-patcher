@@ -124,9 +124,9 @@ The patcher neutralizes local eligibility checks and directs each client into it
 
 `agy-manager` addresses this at two levels:
 
-1. **Secondary binary patch (primary solution):** for `cli`, `app`, and `extension` (x64 and arm64), the patcher now automatically applies a second gate that disables `authclient.unifiedLoginEnabled`. Built-in in-app sign-in then falls back to the classic OAuth flow handled by the patched eligibility gate.
-   - If you already patched with an older version of `agy-manager`, simply run `git pull` and `python manager.py patch` again — the manager detects the unpatched secondary gate and applies only what is missing while keeping your original `.agybak` intact.
-   - Older builds that do not contain `authclient.unifiedLoginEnabled` safely skip the secondary gate.
+1. **Secondary binary patch (primary solution):** for `cli`, `app`, and `extension` (x64 and arm64), the patcher automatically disables unified login: in `app`/`extension`/`cli` via `authclient.unifiedLoginEnabled`, and in `cli` by additionally flipping every inlined `cli/env/env.IsOnOrDefault("AGY_UNIFIED_LOGIN", true)` call site to `default=false`. Built-in sign-in across all clients then falls back to the classic OAuth flow handled by the patched eligibility gate (explicit `AGY_UNIFIED_LOGIN=1` still works if needed).
+   - If you already patched with an older version of `agy-manager`, simply run `git pull` and `python manager.py patch` again — the manager detects the missing gates and applies only what is missing while keeping your original `.agybak` intact.
+   - Older builds without those symbols safely skip the optional gates.
 2. **External sign-in flow (fallback):** [`python manager.py accounts cli-app login`](#login) (and **Sign in with Google** in the TUI) performs the classic Google OAuth flow directly from `manager.py` and writes the classic credential slot. It serves as a fallback in case Google removes the classic flow from in-app sign-in in future builds, and works on headless/SSH machines.
 
 ### Supported Targets
@@ -221,8 +221,8 @@ Antigravity 2.40+ defaults to its *unified session* sign-in flow, whose plan loo
 | Platform | Classic credential written by `login` |
 | :--- | :--- |
 | Windows | Credential Manager entry `gemini:antigravity` (shared by CLI + App + Extension); the unified-session slot and marker are cleared |
-| macOS | macOS Keychain entry (`service="gemini"`, `account="antigravity"`, stored in `zalando/go-keyring` format via `/usr/bin/security -i`); the `antigravity-unified` slot and unified-session marker are cleared. With `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`, writes `~/.gemini/jetski-standalone-oauth-token` instead |
-| Linux | `~/.gemini/jetski-standalone-oauth-token` (mode 0600) — the file the server uses in SSH sessions or with `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` |
+| macOS | macOS Keychain entry (`service="gemini"`, `account="antigravity"`, stored in `zalando/go-keyring` format via `/usr/bin/security -i`); the `antigravity-unified` slot and unified-session marker are cleared. With `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`, writes both file slots: `~/.gemini/jetski-standalone-oauth-token` (App / Extension) and `~/.gemini/antigravity-cli/antigravity-oauth-token` (CLI) |
+| Linux | Both classic file slots (mode 0600): `~/.gemini/jetski-standalone-oauth-token` (App / Extension / `language_server`) and `~/.gemini/antigravity-cli/antigravity-oauth-token` (CLI `agy` 1.6+); previous token and unified-session files in both directories are kept as `*.agybak-<timestamp>` |
 
 ```bash
 python manager.py accounts cli-app login                 # opens the browser
@@ -249,7 +249,7 @@ At startup, the CLI reads the `hasValidAuth` field (the byte at offset `+8`) of 
 2. Without the patch, a zero `hasValidAuth` execution falls through and prints the error. The patch rewrites `cmp byte ptr [reg+8],0` to `test reg,reg` (+`NOP`): since `reg` is non-null here, the `jne` jump always selects the “eligible” branch.
 3. The local gate consequently selects the `eligible` path during both initial login and subsequent CLI runs; the server response and global product configuration remain unchanged.
 4. **arm64 builds** (Windows, Linux, and macOS) locate the same gate inside `handleAuthResult.func1` via `gopclntab`: `cbz xB,eligible` → `ldrb wF,[xB,#8]` → `tbnz wF,#0,eligible` → `[mov x0,xB]` → `bl IneligibilityFromResult` (verifying matching `cbz`/`tbnz` targets and the exact `bl` target). The patch replaces the flag load with `mov wF,#1` for the compiler-allocated register, so the existing `tbnz` always selects the eligible branch. Verified against CLI 1.5.30 for Windows, Linux (glibc and musl), and macOS ARM64, and against CLI 1.5.32 for macOS ARM64; `MultiGate` automatically selects the x64 or arm64 scanner.
-5. **Disabling unified login (`authclient.unifiedLoginEnabled`):** On builds containing `authclient.unifiedLoginEnabled`, the patcher also resolves it via `gopclntab`, verifies the `AGY_UNIFIED_LOGIN` literal and the `os.Getenv` → `strings.TrimSpace` → `strings.ToLower` call chain, and rewrites the stack-split prologue to return `false` immediately (`xor eax,eax ; ret ; nop` on x64, `mov w0,#0 ; ret` on arm64). On older builds without this symbol, the secondary gate is safely skipped; if the symbol is present but unrecognizable, patching safely aborts.
+5. **Disabling unified login (`authclient.unifiedLoginEnabled` and `cli/env/env.IsOnOrDefault`):** On builds containing `authclient.unifiedLoginEnabled`, the patcher resolves it via `gopclntab`, verifies the `AGY_UNIFIED_LOGIN` literal and the `os.Getenv` → `strings.TrimSpace` → `strings.ToLower` call chain, and rewrites the stack-split prologue to return `false` immediately (`xor eax,eax ; ret ; nop` on x64, `mov w0,#0 ; ret` on arm64). On CLI 1.6+ builds, it additionally resolves `cli/env/env.IsOnOrDefault` via `gopclntab`, verifies every call passing the 17-byte `AGY_UNIFIED_LOGIN` literal (leaving other flags such as `AGY_ENABLE_SHARED_SERVER` and `AGY_CLI_HIDE_LOGO` untouched), and flips the `defaultVal` constant from `true` to `false` (`mov ecx, 1` → `mov ecx, 0` on x64; `orr/movz x2/w2, #1` → `mov x2, xzr` on arm64) in place without shifting call offsets or GC stack maps. Verified against CLI 1.6.1 (47 call sites) and real Go x64/arm64 builds. Older builds without these symbols safely skip the optional gates; mixed states or unrecognized call encodings safely abort.
 </details>
 
 <details>

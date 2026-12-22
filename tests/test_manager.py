@@ -348,6 +348,66 @@ def _go_unified_login_fixture(arch="x64", text_va=0x1000, env_literal=b"AGY_UNIF
     return funcs, code, fn_off, expected_fix
 
 
+def _go_cli_unified_login_fixture(arch="x64", text_va=0x1000, bad_default=False):
+    """Build two CLI env.IsOnOrDefault("AGY_UNIFIED_LOGIN", true) callers plus a 17-byte decoy."""
+    stub = (b"\xc3" * 16) if arch == "x64" else (b"\xc0\x03\x5f\xd6" * 4)
+    if arch == "x64":
+        fn1_off, fn2_off, decoy_off = 0x10, 0x30, 0x50
+        lit_agy_off = 0x70
+        lit_decoy_off = 0x90
+        def_bytes = (b"\xb9\x02\x00\x00\x00" if bad_default else b"\xb9\x01\x00\x00\x00")
+        def make_caller(off, lit_off, d_bytes, nop=b""):
+            lea_disp = struct.pack("<i", lit_off - (off + 7))
+            call_pos = 17 + len(nop)
+            call_disp = struct.pack("<i", 0x00 - (off + call_pos + 5))
+            body = b"\x48\x8d\x05" + lea_disp + b"\xbb\x11\x00\x00\x00" + d_bytes + nop + b"\xe8" + call_disp
+            return body.ljust(0x1F, b"\x90") + b"\xc3"
+        code = (
+            stub
+            + make_caller(fn1_off, lit_agy_off, def_bytes)
+            + make_caller(fn2_off, lit_agy_off, b"\xb9\x01\x00\x00\x00", nop=b"\x66\x90")
+            + make_caller(decoy_off, lit_decoy_off, b"\xb9\x01\x00\x00\x00")
+            + b"AGY_UNIFIED_LOGIN\0".ljust(0x20, b"\0")
+            + b"AGY_CLI_HIDE_LOGO\0"
+        )
+        expected_edits = ((fn1_off + 12, b"\xb9\x00\x00\x00\x00"), (fn2_off + 12, b"\xb9\x00\x00\x00\x00"))
+    else:
+        fn1_off, fn2_off, decoy_off = 0x10, 0x30, 0x50
+        lit_agy_off = 0x70
+        lit_decoy_off = 0x90
+        agy_poff = (text_va + lit_agy_off) & 0xFFF
+        decoy_poff = (text_va + lit_decoy_off) & 0xFFF
+        def_ins = 0xD2800042 if bad_default else 0xB24003E2  # movz x2,#2 vs orr x2,xzr,#1
+        bl = lambda off, pos: 0x94000000 | (((0x00 - (off + pos)) // 4) & 0x03FFFFFF)
+        def make_arm_caller(off, poff, d_ins):
+            return struct.pack(
+                "<IIIIIIII",
+                0x90000000,                       # adrp x0, #0
+                0x91000000 | (poff << 10),        # add x0, x0, #poff
+                0xD2800221,                       # movz x1, #17
+                d_ins,                            # orr x2, xzr, #1
+                bl(off, 0x10),                    # bl env.IsOnOrDefault
+                0xD65F03C0, 0xD503201F, 0xD503201F,
+            )
+        code = (
+            stub
+            + make_arm_caller(fn1_off, agy_poff, def_ins)
+            + make_arm_caller(fn2_off, agy_poff, 0x52800022)  # movz w2, #1
+            + make_arm_caller(decoy_off, decoy_poff, 0xB24003E2)
+            + b"AGY_UNIFIED_LOGIN\0".ljust(0x20, b"\0")
+            + b"AGY_CLI_HIDE_LOGO\0"
+        )
+        fix = struct.pack("<I", manager._ARM64_CLI_DEFAULT_FALSE)
+        expected_edits = ((fn1_off + 12, fix), (fn2_off + 12, fix))
+    funcs = [
+        (b"google3/third_party/jetski/cli/env/env.IsOnOrDefault", 0x00, 0x10),
+        (b"google3/third_party/jetski/cli/model/model.AuthModel.unifiedOptions", fn1_off, fn2_off),
+        (b"google3/third_party/jetski/cli/backend/backend.(*ServerBackend).UnifiedAuthPolicy", fn2_off, decoy_off),
+        (b"google3/third_party/jetski/cli/render/render.Banner", decoy_off, lit_agy_off),
+    ]
+    return funcs, code, expected_edits
+
+
 class SignatureAndFormatTests(unittest.TestCase):
     def test_current_signatures_recognize_original_patched_and_reject_invalid(self):
         # Verify PE, ELF, and Mach-O gopclntab resolution for x64 and arm64.
@@ -363,6 +423,7 @@ class SignatureAndFormatTests(unittest.TestCase):
             cli_funcs, cli_code, cli_rel, cli_fix = _go_cli_fixture(arch)
             val_funcs, val_code, val_rel, val_fix = _go_validator_fixture(arch)
             uni_funcs, uni_code, uni_rel, uni_fix = _go_unified_login_fixture(arch, text_va=text_va)
+            cli_uni_funcs, cli_uni_code, cli_uni_edits = _go_cli_unified_login_fixture(arch, text_va=text_va)
             for target_name, multi, funcs, code, rel, expected_fix in (
                 ("cli", manager.CLI_GATE, cli_funcs, cli_code, cli_rel, cli_fix),
                 ("app", manager.APP_GATE, val_funcs, val_code, val_rel, val_fix),
@@ -377,6 +438,21 @@ class SignatureAndFormatTests(unittest.TestCase):
                     patched = img[:off] + spec.fix + img[off + len(spec.fix):]
                     state2, got_off2, spec2 = multi.resolve(patched, ((text_off, text_off + len(code)),), arch=arch)
                     self.assertEqual((state2, got_off2, spec2), ("patched", off, spec))
+            with self.subTest(fmt=fmt, arch=arch, target="cli_unified_login"):
+                img, text_off = build(cli_uni_funcs, cli_uni_code)
+                ranges = ((text_off, text_off + len(cli_uni_code)),)
+                exp = tuple((text_off + rel_off, fix) for rel_off, fix in cli_uni_edits)
+                state, got_off, spec = manager.CLI_UNIFIED_LOGIN_GATE.resolve(img, ranges, arch=arch)
+                self.assertEqual((state, got_off, spec.edits), ("unpatched", exp[0][0], exp))
+                # Mixed (1 patched, 1 unpatched) must be rejected as ambiguous.
+                mixed = bytearray(img)
+                mixed[exp[0][0]:exp[0][0] + len(exp[0][1])] = exp[0][1]
+                with self.assertRaises(manager.SignatureAmbiguous):
+                    manager.CLI_UNIFIED_LOGIN_GATE.resolve(bytes(mixed), ranges, arch=arch)
+                for e_off, e_fix in exp:
+                    mixed[e_off:e_off + len(e_fix)] = e_fix
+                state2, got_off2, spec2 = manager.CLI_UNIFIED_LOGIN_GATE.resolve(bytes(mixed), ranges, arch=arch)
+                self.assertEqual((state2, got_off2, spec2), ("patched", exp[0][0], spec))
 
         # Verify register and stack-offset resilience (e.g., disp8 [rsp+0x78] and w3/x0 [sp,#0x80]).
         alt_x64 = bytes.fromhex("80780800740d488b54247848895060") + b"\x90" * 4 + b"\xc3"
@@ -415,6 +491,14 @@ class SignatureAndFormatTests(unittest.TestCase):
             old_img = _minimal_go_pe(val_funcs, val_code, machine)
             with self.assertRaises(manager.OptionalGateAbsent):
                 manager.UNIFIED_LOGIN_GATE.resolve(old_img, ((0x200, 0x200 + len(val_code)),), arch=arch)
+            with self.assertRaises(manager.OptionalGateAbsent):
+                manager.CLI_UNIFIED_LOGIN_GATE.resolve(old_img, ((0x200, 0x200 + len(val_code)),), arch=arch)
+
+            bad_cu_funcs, bad_cu_code, _ = _go_cli_unified_login_fixture(arch, text_va=0x140001000, bad_default=True)
+            bad_cu_img = _minimal_go_pe(bad_cu_funcs, bad_cu_code, machine)
+            with self.assertRaises(manager.SignatureNotFound) as ctx:
+                manager.CLI_UNIFIED_LOGIN_GATE.resolve(bad_cu_img, ((0x200, 0x200 + len(bad_cu_code)),), arch=arch)
+            self.assertNotIsInstance(ctx.exception, manager.OptionalGateAbsent)
 
         # Optional unifiedLoginEnabled transaction lifecycle: older build, combined patch,
         # upgrade from primary-only patched build, and safe failure when symbol is unrecognizable.
@@ -1697,28 +1781,45 @@ class AccountAndUsageTests(unittest.TestCase):
         grant = {"access_token": "fixture-access-new", "refresh_token": "fixture-refresh-new"}
         with tempfile.TemporaryDirectory() as tmp:
             home = os.path.join(tmp, "home")
-            paths = {"token": os.path.join(home, ".gemini", manager._LOGIN_TOKEN_FILE)}
-            paths["unified"], paths["flag"] = paths["token"] + "-unified", paths["token"] + "-unified-session"
+            slots = (
+                manager._login_file_slot(os.path.join(home, ".gemini", manager._LOGIN_TOKEN_FILE)),
+                manager._login_file_slot(
+                    os.path.join(home, ".gemini", manager._LOGIN_CLI_DIR, manager._LOGIN_CLI_TOKEN_FILE)
+                ),
+            )
             with mock.patch.object(manager.os.path, "expanduser", return_value=home):
-                self.assertEqual(manager._login_paths(), paths)
-            os.makedirs(os.path.dirname(paths["token"]))
-            for name, path in paths.items():
-                _write(path, b"old " + name.encode())
-            # Write failure before replacement keeps existing files intact and removes temp file.
-            with (mock.patch.object(manager, "_login_paths", return_value=paths),
-                  mock.patch.object(manager.os, "fsync", side_effect=OSError("disk full"))):
-                with self.assertRaises(OSError):
-                    manager._login_store_file(b'{"token":{}}')
-            with open(paths["token"], "rb") as handle:
-                self.assertEqual(handle.read(), b"old token")
-            folder = os.path.dirname(paths["token"])
-            self.assertFalse(any(entry.endswith(".tmp") for entry in os.listdir(folder)))
+                self.assertEqual(manager._login_paths(), slots)
+            for idx, paths in enumerate(slots):
+                os.makedirs(os.path.dirname(paths["token"]), exist_ok=True)
+                for name, path in paths.items():
+                    _write(path, f"old {idx} {name}".encode())
+            # Write failure on either slot keeps all existing files intact and removes all temp files.
+            for fail_on in (1, 2):
+                with self.subTest(fsync_fail_slot=fail_on):
+                    calls = {"n": 0}
+
+                    def flaky_fsync(_fd):
+                        calls["n"] += 1
+                        if calls["n"] == fail_on:
+                            raise OSError("disk full")
+
+                    with (mock.patch.object(manager, "_login_paths", return_value=slots),
+                          mock.patch.object(manager.os, "fsync", side_effect=flaky_fsync)):
+                        with self.assertRaises(OSError):
+                            manager._login_store_file(b'{"token":{}}')
+                    for idx, paths in enumerate(slots):
+                        with open(paths["token"], "rb") as handle:
+                            self.assertEqual(handle.read(), f"old {idx} token".encode())
+                        folder = os.path.dirname(paths["token"])
+                        self.assertFalse(any(entry.endswith(".tmp") for entry in os.listdir(folder)))
 
             out = io.StringIO()
+            shared_flag = os.path.join(tmp, "flag")
+            _write(shared_flag, b"")
             with (mock.patch.object(manager.os, "name", "posix"),
                   mock.patch.object(manager, "_login_storage", return_value="file"),
-                  mock.patch.object(manager, "_login_paths", return_value=paths),
-                  mock.patch.object(manager, "_unified_session_flag_path", return_value=os.path.join(tmp, "flag")),
+                  mock.patch.object(manager, "_login_paths", return_value=slots),
+                  mock.patch.object(manager, "_unified_session_flag_path", return_value=shared_flag),
                   mock.patch.object(manager, "_accounts_busy", return_value=[]),
                   mock.patch.object(manager, "_usage_live_bundle") as live,
                   mock.patch.object(manager, "_LoginCallback", self._login_callback(("4/fixture-code", None))),
@@ -1730,21 +1831,24 @@ class AccountAndUsageTests(unittest.TestCase):
                 )
             browser.assert_not_called()
             live.assert_not_called()
-            with open(paths["token"], "rb") as handle:
-                stored = json.load(handle)
-            self.assertEqual(stored["token"]["refresh_token"], "fixture-refresh-new")
-            self.assertNotIn("id_token_email", stored)
-            names = os.listdir(folder)
-            for name, path in paths.items():
-                backups = [entry for entry in names
-                           if entry.startswith(os.path.basename(path) + manager.BAK + "-")]
-                self.assertEqual(len(backups), 1, name)
-                with open(os.path.join(folder, backups[0]), "rb") as handle:
-                    self.assertEqual(handle.read(), b"old " + name.encode())
-            self.assertFalse(any(entry.endswith(".tmp") for entry in names))
-            if os.name != "nt":
-                self.assertEqual(stat.S_IMODE(os.stat(paths["token"]).st_mode), 0o600)
-            self.assertIn("saved to " + paths["token"], out.getvalue())
+            self.assertFalse(os.path.exists(shared_flag))
+            for idx, paths in enumerate(slots):
+                with open(paths["token"], "rb") as handle:
+                    stored = json.load(handle)
+                self.assertEqual(stored["token"]["refresh_token"], "fixture-refresh-new")
+                self.assertNotIn("id_token_email", stored)
+                folder = os.path.dirname(paths["token"])
+                names = os.listdir(folder)
+                for name, path in paths.items():
+                    backups = [entry for entry in names
+                               if entry.startswith(os.path.basename(path) + manager.BAK + "-")]
+                    self.assertEqual(len(backups), 1, (idx, name))
+                    with open(os.path.join(folder, backups[0]), "rb") as handle:
+                        self.assertEqual(handle.read(), f"old {idx} {name}".encode())
+                self.assertFalse(any(entry.endswith(".tmp") for entry in names))
+                if os.name != "nt":
+                    self.assertEqual(stat.S_IMODE(os.stat(paths["token"]).st_mode), 0o600)
+                self.assertIn(paths["token"], out.getvalue())
             for secret in ("fixture-access-new", "fixture-refresh-new", "fixture-code"):
                 self.assertNotIn(secret, out.getvalue())
 
