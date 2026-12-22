@@ -372,9 +372,9 @@ def _go_cli_unified_login_fixture(arch="x64", text_va=0x1000, bad_default=False)
         )
         expected_edits = ((fn1_off + 12, b"\xb9\x00\x00\x00\x00"), (fn2_off + 12, b"\xb9\x00\x00\x00\x00"))
     else:
-        fn1_off, fn2_off, decoy_off = 0x10, 0x30, 0x50
-        lit_agy_off = 0x70
-        lit_decoy_off = 0x90
+        fn1_off, fn2_off, fn3_off, decoy_off = 0x10, 0x30, 0x50, 0x70
+        lit_agy_off = 0x90
+        lit_decoy_off = 0xB0
         agy_poff = (text_va + lit_agy_off) & 0xFFF
         decoy_poff = (text_va + lit_decoy_off) & 0xFFF
         def_ins = 0xD2800042 if bad_default else 0xB24003E2  # movz x2,#2 vs orr x2,xzr,#1
@@ -389,20 +389,42 @@ def _go_cli_unified_login_fixture(arch="x64", text_va=0x1000, bad_default=False)
                 bl(off, 0x10),                    # bl env.IsOnOrDefault
                 0xD65F03C0, 0xD503201F, 0xD503201F,
             )
+        # Real Linux ARM64 1.6.2 CommitUnifiedPlan pattern: x2=1 hoisted and reused by strb w2.
+        shared_r2_caller = struct.pack(
+            "<IIIIIIII",
+            0xB24003E2,                           # orr x2, xzr, #1
+            0x39031BE2,                           # strb w2, [sp, #0xc6]
+            0x90000000,                           # adrp x0, #0
+            0x91000000 | (agy_poff << 10),        # add x0, x0, #agy_poff
+            0xD2800221,                           # movz x1, #17
+            bl(fn3_off, 0x14),                    # bl env.IsOnOrDefault -> mov w0, #0
+            0xD65F03C0, 0xD503201F,
+        )
         code = (
             stub
             + make_arm_caller(fn1_off, agy_poff, def_ins)
             + make_arm_caller(fn2_off, agy_poff, 0x52800022)  # movz w2, #1
+            + shared_r2_caller
             + make_arm_caller(decoy_off, decoy_poff, 0xB24003E2)
             + b"AGY_UNIFIED_LOGIN\0".ljust(0x20, b"\0")
             + b"AGY_CLI_HIDE_LOGO\0"
         )
         fix = struct.pack("<I", manager._ARM64_CLI_DEFAULT_FALSE)
-        expected_edits = ((fn1_off + 12, fix), (fn2_off + 12, fix))
+        fix_ret = struct.pack("<I", manager._ARM64_CLI_RET_FALSE)
+        expected_edits = ((fn1_off + 12, fix), (fn2_off + 12, fix), (fn3_off + 20, fix_ret))
     funcs = [
         (b"google3/third_party/jetski/cli/env/env.IsOnOrDefault", 0x00, 0x10),
         (b"google3/third_party/jetski/cli/model/model.AuthModel.unifiedOptions", fn1_off, fn2_off),
-        (b"google3/third_party/jetski/cli/backend/backend.(*ServerBackend).UnifiedAuthPolicy", fn2_off, decoy_off),
+        (
+            b"google3/third_party/jetski/cli/backend/backend.(*ServerBackend).UnifiedAuthPolicy",
+            fn2_off,
+            decoy_off if arch == "x64" else fn3_off,
+        ),
+        *(
+            []
+            if arch == "x64"
+            else [(b"google3/third_party/jetski/cli/backend/backend.(*ServerBackend).CommitUnifiedPlan", fn3_off, decoy_off)]
+        ),
         (b"google3/third_party/jetski/cli/render/render.Banner", decoy_off, lit_agy_off),
     ]
     return funcs, code, expected_edits

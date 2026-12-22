@@ -1640,6 +1640,7 @@ _STRINGS_LOWER_SYMBOL = b"strings.ToLower\0"
 _UNIFIED_LOGIN_ENV = b"AGY_UNIFIED_LOGIN"
 _ARM64_CLI_DEFAULT_TRUE = (0xB24003E2, 0x320003E2, 0xD2800022, 0x52800022)
 _ARM64_CLI_DEFAULT_FALSE = 0xAA1F03E2
+_ARM64_CLI_RET_FALSE = 0x52800000  # mov w0, #0
 
 # x64 register numbers usable directly in [reg+disp8] without SIB/disp0 special cases.
 _X64_BASE_REGS = (0, 1, 2, 3, 6, 7, 8, 9, 10, 11, 14, 15)
@@ -2301,13 +2302,43 @@ def _is_arm64_control_flow(ins: int) -> bool:
     )
 
 
+def _arm64_r2_effect(ins: int) -> tuple[bool, bool]:
+    """Return (reads_r2, writes_r2) conservatively for a non-branch ARM64 instruction."""
+    if ins == 0xD503201F:  # nop
+        return False, False
+    if (ins & 0x1F000000) == 0x10000000:  # adr / adrp
+        return False, (ins & 31) == 2
+    if (ins & 0x1F800000) == 0x12800000:  # movz / movn / movk
+        is_movk = (ins & 0x60000000) == 0x60000000
+        return is_movk and (ins & 31) == 2, (ins & 31) == 2
+    if (ins & 0x1F000000) == 0x11000000 or (ins & 0x1F800000) == 0x12000000:  # add/sub/logic imm
+        return ((ins >> 5) & 31) == 2, (ins & 31) == 2
+    if (ins & 0x3B000000) in (0x38000000, 0x39000000):  # ldr/str (unsigned/unscaled/pre/post)
+        is_store = ((ins >> 22) & 3) == 0
+        wb = (ins & 0x01000000) == 0 and ((ins >> 10) & 3) in (1, 3)
+        rt, rn = ins & 31, (ins >> 5) & 31
+        if is_store:
+            return rt == 2 or rn == 2, wb and rn == 2
+        return rn == 2, rt == 2 or (wb and rn == 2)
+    if (ins & 0x3A000000) == 0x28000000:  # ldp / stp
+        is_load = bool(ins & 0x00400000)
+        wb = ((ins >> 23) & 3) in (1, 3)
+        rt, rt2, rn = ins & 31, (ins >> 10) & 31, (ins >> 5) & 31
+        if is_load:
+            return rn == 2, rt == 2 or rt2 == 2 or (wb and rn == 2)
+        return rt == 2 or rt2 == 2 or rn == 2, wb and rn == 2
+    return ((ins >> 5) & 31) == 2 or ((ins >> 16) & 31) == 2, (ins & 31) == 2
+
+
 def _scan_cli_unified_login_arm64(
     data: bytes | mmap.mmap, pcln: _GoPclntab, ranges: RangeList
 ) -> tuple[str, int, tuple[tuple[int, bytes], ...]]:
     """Flip every CLI env.IsOnOrDefault("AGY_UNIFIED_LOGIN", true) default to false (arm64).
 
     Matches: adrp/add x0,AGY_UNIFIED_LOGIN ; movz x1/w1,#17 ; (orr/movz x2/w2,#1 | mov x2,xzr) ;
-    bl env.IsOnOrDefault -> rewrites defaultVal load to mov x2,xzr (0xAA1F03E2).
+    bl env.IsOnOrDefault -> rewrites a dedicated defaultVal load to mov x2,xzr (0xAA1F03E2).
+    When the compiler hoists and reuses x2=1 before the call (e.g. for a defer flag store),
+    rewrites bl env.IsOnOrDefault itself to mov w0,#0 (0x52800000) without disturbing x2.
     """
     try:
         ison_off, _ = pcln.find_function(_CLI_ENV_ISON_SYMBOL, ranges)
@@ -2322,8 +2353,9 @@ def _scan_cli_unified_login_arm64(
         struct.pack("<I", 0x52800001 | (len(_UNIFIED_LOGIN_ENV) << 5)),  # movz w1, #17
     )
     fix = struct.pack("<I", _ARM64_CLI_DEFAULT_FALSE)
+    fix_ret_false = struct.pack("<I", _ARM64_CLI_RET_FALSE)
     matches: list[tuple[str, int, bytes]] = []
-    seen_bl: set[int] = set()
+    seen_sites: set[int] = set()
     for r_start, r_end in ranges:
         candidates: list[int] = []
         for needle in len_needles:
@@ -2338,17 +2370,26 @@ def _scan_cli_unified_login_arm64(
         for idx in sorted(set(candidates)):
             if ul_bounds and ul_bounds[0] <= idx < ul_bounds[1]:
                 continue
-            bl_pos: int | None = None
+            site_kind: str | None = None
+            end_pos: int | None = None
+            ret0_hits: list[int] = []
             for pos in range(idx + 4, min(r_end - 3, idx + 28), 4):
                 ins = struct.unpack_from("<I", data, pos)[0]
                 if (ins & 0xFC000000) == 0x94000000:  # bl target
                     dst = pos + _sign_extend(ins & 0x03FFFFFF, 26) * 4
                     if dst == ison_off:
-                        bl_pos = pos
+                        site_kind = "call"
+                        end_pos = pos
+                    ret0_hits.clear()
                     break
+                if ins == _ARM64_CLI_RET_FALSE:
+                    ret0_hits.append(pos)
                 if _is_arm64_control_flow(ins):
                     break
-            if bl_pos is None or bl_pos in seen_bl:
+            if site_kind is None and len(ret0_hits) == 1:
+                site_kind = "ret0"
+                end_pos = ret0_hits[0]
+            if end_pos is None or end_pos in seen_sites:
                 continue
             bb_start = idx
             for pos in range(idx - 4, max(r_start, idx - 24) - 1, -4):
@@ -2357,8 +2398,7 @@ def _scan_cli_unified_login_arm64(
                 bb_start = pos
             adrp_pages: dict[int, int] = {}
             x0_is_agy = False
-            def_hits: list[tuple[str, int]] = []
-            for pos in range(bb_start, bl_pos, 4):
+            for pos in range(bb_start, end_pos, 4):
                 ins = struct.unpack_from("<I", data, pos)[0]
                 if (ins & 0x9F000000) == 0x90000000:  # adrp xRd, page
                     va = pcln.layout.foff_to_va(pos)
@@ -2372,17 +2412,35 @@ def _scan_cli_unified_login_arm64(
                     rn = (ins >> 5) & 0x1F
                     if rn in adrp_pages and (adrp_pages[rn] + ((ins >> 10) & 0xFFF)) in agy_vas:
                         x0_is_agy = True
-                if ins in _ARM64_CLI_DEFAULT_TRUE:
-                    def_hits.append(("unpatched", pos))
-                elif ins == _ARM64_CLI_DEFAULT_FALSE:
-                    def_hits.append(("patched", pos))
             if not x0_is_agy:
                 continue
-            seen_bl.add(bl_pos)
-            if len(def_hits) != 1:
-                raise SignatureNotFound("CLI unified-login arm64 defaultVal encoding mismatch")
-            state, def_pos = def_hits[0]
-            matches.append((state, def_pos, fix))
+            r2_read_after = False
+            def_pos: int | None = None
+            def_ins: int | None = None
+            for pos in range(end_pos - 4, max(r_start, end_pos - 96) - 1, -4):
+                ins = struct.unpack_from("<I", data, pos)[0]
+                if _is_arm64_control_flow(ins):
+                    break
+                reads_r2, writes_r2 = _arm64_r2_effect(ins)
+                if writes_r2:
+                    def_pos, def_ins = pos, ins
+                    break
+                if reads_r2:
+                    r2_read_after = True
+            if site_kind == "call":
+                seen_sites.add(end_pos)
+                if def_pos is not None and def_ins in _ARM64_CLI_DEFAULT_TRUE:
+                    if r2_read_after:
+                        matches.append(("unpatched", end_pos, fix_ret_false))
+                    else:
+                        matches.append(("unpatched", def_pos, fix))
+                elif def_pos is not None and def_ins == _ARM64_CLI_DEFAULT_FALSE and not r2_read_after:
+                    matches.append(("patched", def_pos, fix))
+                else:
+                    raise SignatureNotFound("CLI unified-login arm64 defaultVal encoding mismatch")
+            elif def_pos is not None and def_ins in _ARM64_CLI_DEFAULT_TRUE and r2_read_after:
+                seen_sites.add(end_pos)
+                matches.append(("patched", end_pos, fix_ret_false))
     return _finalize_multi_site_scan(
         matches,
         "no CLI AGY_UNIFIED_LOGIN call sites found",
