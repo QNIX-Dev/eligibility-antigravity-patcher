@@ -210,6 +210,67 @@ def _minimal_go_elf(funcs, code, machine=0x3E):
     return bytes(image)
 
 
+def _sleb128(value):
+    out = bytearray()
+    while True:
+        byte = value & 0x7F
+        value >>= 7
+        if (value == 0 and not byte & 0x40) or (value == -1 and byte & 0x40):
+            out.append(byte)
+            break
+        out.append(byte | 0x80)
+    return bytes(out)
+
+def _packed_android_rela(relocs):
+    out = bytearray(b"APS2")
+    out += _sleb128(len(relocs)) + _sleb128(0)
+    prev_offset = 0
+    prev_addend = 0
+    for offset, info, addend in relocs:
+        out += _sleb128(1) + _sleb128(8)  # HAS_ADDEND, ungrouped
+        out += _sleb128(offset - prev_offset)
+        out += _sleb128(info)
+        out += _sleb128(addend - prev_addend)
+        prev_offset = offset
+        prev_addend = addend
+    return bytes(out)
+
+def _minimal_go_elf_android_relocs(funcs, code, machine=0xB7):
+    arch = "arm64" if machine == 0xB7 else "x64"
+    pcln = _build_gopclntab(funcs, arch=arch)
+    text_off = 0x100
+    text_size = max(0x40, (len(code) + 0x1F) & ~0x1F)
+    ro_off = text_off + text_size
+    ro_size = max(0x40, (len(pcln) + 0x1F) & ~0x1F)
+    go_text_va = text_off + 0x20
+    pcln_va = ro_off
+    rel_type = 0x403 if arch == "arm64" else 8
+    base_ro = 0x4000
+    packed = _packed_android_rela((
+        (base_ro, rel_type, pcln_va),
+        (base_ro + 8, rel_type, pcln_va + 0x48),
+        (base_ro + 176, rel_type, go_text_va),
+    ))
+    rela_off = ro_off + ro_size
+    shoff = (rela_off + len(packed) + 0x3F) & ~0x3F
+    image = bytearray(shoff + 2 * 64)
+    image[:6] = b"\x7fELF\x02\x01"
+    struct.pack_into("<H", image, 18, machine)
+    struct.pack_into("<Q", image, 32, 64)
+    struct.pack_into("<Q", image, 40, shoff)
+    struct.pack_into("<HH", image, 54, 56, 2)
+    struct.pack_into("<HHH", image, 58, 64, 2, 0)
+    struct.pack_into("<IIQQQQ", image, 64, 1, 5, text_off, text_off, text_off, text_size)
+    struct.pack_into("<IIQQQQ", image, 64 + 56, 1, 4, ro_off, ro_off, ro_off, ro_size)
+    image[text_off:text_off + len(code)] = code
+    image[ro_off:ro_off + len(pcln)] = pcln
+    image[rela_off:rela_off + len(packed)] = packed
+    struct.pack_into(
+        "<IIQQQQIIQQ", image, shoff + 64,
+        0, 0x60000002, 0, 0, rela_off, len(packed), 0, 0, 8, 24,
+    )
+    return bytes(image)
+
 def _minimal_go_macho(funcs, code, cputype=0x0100000C):
     arch = "arm64" if cputype == 0x0100000C else "x64"
     pcln = _build_gopclntab(funcs, arch=arch)
@@ -630,6 +691,22 @@ class SignatureAndFormatTests(unittest.TestCase):
                         manager.executable_info(path)
                     self.assertIn(expected, str(cm.exception))
                     self.assertNotIn("unsupported Mach-O header", str(cm.exception))
+
+    def test_android_packed_relocations_resolve_go_text_base(self):
+        funcs = [(b"main.go/f", 0, 0x20)]
+        arm_code = b"\xc0\x03\x5f\xd6" * 16
+        img = _minimal_go_elf_android_relocs(funcs, arm_code, machine=0xB7)
+        pcln = manager._GoPclntab.parse(img, "arm64")
+        self.assertIsNotNone(pcln)
+        self.assertEqual(pcln.text_base, 0x120)
+        self.assertEqual(
+            pcln.find_function(b"main.go/f\0", ((0x100, 0x140),)),
+            (0x120, 0x140),
+        )
+        broken = bytearray(img)
+        broken[broken.find(b"APS2")] = 0
+        pcln2 = manager._GoPclntab.parse(bytes(broken), "arm64")
+        self.assertEqual(pcln2.text_base, 0x100)
 
     def test_gate_status_scans_only_executable_ranges_for_detected_arch(self):
         gate = manager.Gate(b"ORIG", b"DONE", b"DONE")

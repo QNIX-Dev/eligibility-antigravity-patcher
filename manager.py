@@ -59,6 +59,13 @@ _WIN_ERROR_LOCK_VIOLATION = 33
 _PE_SCN_MEM_EXECUTE = 0x20000000
 _ELF_PT_LOAD = 1
 _ELF_PF_X = 1
+_ELF_SHT_RELA = 4
+_ELF_SHT_ANDROID_RELA = 0x60000002
+_ELF_RELATIVE_TYPES = (8, 1027)  # R_X86_64_RELATIVE, R_AARCH64_RELATIVE
+_RELOCATION_GROUPED_BY_INFO_FLAG = 1
+_RELOCATION_GROUPED_BY_OFFSET_DELTA_FLAG = 2
+_RELOCATION_GROUPED_BY_ADDEND_FLAG = 4
+_RELOCATION_GROUP_HAS_ADDEND_FLAG = 8
 _MACHO_LC_SEGMENT_64 = 0x19
 _MACHO_S_ATTR_PURE_INSTRUCTIONS = 0x80000000
 _MACHO_S_ATTR_SOME_INSTRUCTIONS = 0x00000400
@@ -746,6 +753,7 @@ class _BinaryLayout(NamedTuple):
     pcln_candidates: tuple[tuple[int, int], ...]
     data_ranges: tuple[tuple[int, int], ...]
     rela_ranges: tuple[tuple[int, int], ...]
+    android_rela_ranges: tuple[tuple[int, int], ...] = ()
 
     def va_to_foff(self, va: int) -> int | None:
         for va_start, va_end, file_off in self.va_maps:
@@ -856,6 +864,7 @@ def _elf_binary_layout(data: bytes | mmap.mmap) -> _BinaryLayout | None:
     pcln_items: list[tuple[bytes, int, int]] = []
     data_items: list[tuple[bytes, int, int]] = []
     rela_ranges: list[tuple[int, int]] = []
+    android_rela_ranges: list[tuple[int, int]] = []
     if (
         e_shoff
         and e_shnum
@@ -881,8 +890,10 @@ def _elf_binary_layout(data: bytes | mmap.mmap) -> _BinaryLayout | None:
                 name = bytes(data[shstr_off + sh_name:shstr_end if nul == -1 else nul])
             if name == b".text":
                 text_foff = sh_offset
-            if sh_type == 4:  # SHT_RELA
+            if sh_type == _ELF_SHT_RELA:
                 rela_ranges.append((sh_offset, end))
+            elif sh_type == _ELF_SHT_ANDROID_RELA:
+                android_rela_ranges.append((sh_offset, end))
             if name in _ELF_PCLN_SECTIONS:
                 pcln_items.append((name, sh_offset, end))
             if name in _ELF_DATA_SECTIONS:
@@ -900,7 +911,12 @@ def _elf_binary_layout(data: bytes | mmap.mmap) -> _BinaryLayout | None:
         else tuple(writable_loads)
     )
     return _BinaryLayout(
-        tuple(va_maps), text_foff, pcln_candidates, data_ranges, tuple(rela_ranges)
+        tuple(va_maps),
+        text_foff,
+        pcln_candidates,
+        data_ranges,
+        tuple(rela_ranges),
+        tuple(android_rela_ranges),
     )
 
 
@@ -1001,6 +1017,100 @@ def _binary_layout(data: bytes | mmap.mmap, arch: str | None) -> _BinaryLayout |
         return _macho_binary_layout(data, arch)
     return None
 
+
+def _android_rela_text_base(
+    data: bytes | mmap.mmap,
+    start: int,
+    end: int,
+    pcln_va: int,
+    expected_fn_va: int,
+    text_start_va: int,
+    exec_end_va: int,
+) -> int | None:
+    """Resolve runtime.text from an SHT_ANDROID_RELA APS2 packed section.
+
+    Android NDK lld packs dynamic RELATIVE relocations into APS2 SLEB128
+    groups (sh_type 0x60000002). Reconstruct the firstmoduledata chain
+    (pcHeader -> funcnametab -> text at struct offsets 0, 8, 176).
+    """
+    if end - start < 8 or data[start:start + 4] != b"APS2":
+        return None
+
+    def sleb(pos: int) -> tuple[int, int]:
+        result = 0
+        shift = 0
+        while pos < end:
+            byte = data[pos]
+            pos += 1
+            result |= (byte & 0x7F) << shift
+            shift += 7
+            if not byte & 0x80:
+                if byte & 0x40:
+                    result -= 1 << shift
+                return result, pos
+            if shift > 63:
+                break
+        raise ValueError("invalid packed relocation SLEB128")
+
+    try:
+        count, pos = sleb(start + 4)
+        if count <= 0 or count > 10_000_000:
+            return None
+        r_offset, pos = sleb(pos)
+        r_info = 0
+        r_addend = 0
+        pc_offsets: set[int] = set()
+        fn_offsets: set[int] = set()
+        text_by_offset: dict[int, int] = {}
+        done = 0
+        while done < count:
+            group_size, pos = sleb(pos)
+            if group_size <= 0 or done + group_size > count:
+                return None
+            group_flags, pos = sleb(pos)
+            group_offset_delta = 0
+            if group_flags & _RELOCATION_GROUPED_BY_OFFSET_DELTA_FLAG:
+                group_offset_delta, pos = sleb(pos)
+            if group_flags & _RELOCATION_GROUPED_BY_INFO_FLAG:
+                r_info, pos = sleb(pos)
+            reloc_flags = group_flags & (
+                _RELOCATION_GROUP_HAS_ADDEND_FLAG | _RELOCATION_GROUPED_BY_ADDEND_FLAG
+            )
+            if reloc_flags == (
+                _RELOCATION_GROUP_HAS_ADDEND_FLAG | _RELOCATION_GROUPED_BY_ADDEND_FLAG
+            ):
+                delta, pos = sleb(pos)
+                r_addend += delta
+            elif reloc_flags != _RELOCATION_GROUP_HAS_ADDEND_FLAG:
+                r_addend = 0
+            for _ in range(group_size):
+                if group_flags & _RELOCATION_GROUPED_BY_OFFSET_DELTA_FLAG:
+                    r_offset += group_offset_delta
+                else:
+                    delta, pos = sleb(pos)
+                    r_offset += delta
+                if not group_flags & _RELOCATION_GROUPED_BY_INFO_FLAG:
+                    r_info, pos = sleb(pos)
+                if reloc_flags == _RELOCATION_GROUP_HAS_ADDEND_FLAG:
+                    delta, pos = sleb(pos)
+                    r_addend += delta
+                if (r_info & 0xFFFFFFFF) not in _ELF_RELATIVE_TYPES:
+                    continue
+                if r_addend == pcln_va:
+                    pc_offsets.add(r_offset)
+                elif r_addend == expected_fn_va:
+                    fn_offsets.add(r_offset)
+                elif text_start_va <= r_addend < exec_end_va:
+                    text_by_offset[r_offset] = r_addend
+            done += group_size
+    except (ValueError, IndexError):
+        return None
+    for base_ro in pc_offsets:
+        if base_ro + 8 in fn_offsets:
+            text_va = text_by_offset.get(base_ro + 176)
+            if text_va is not None:
+                return text_va
+    return None
 
 class _GoPclntab:
     """Fast stdlib parser for Go 1.20+ gopclntab function lookup."""
@@ -1136,6 +1246,27 @@ class _GoPclntab:
                             if text_off is not None:
                                 return text_off
                     pos = hit + 1
+            # Android NDK packed SHT_ANDROID_RELA (APS2) firstmoduledata relocations.
+            text_foff = self.layout.text_foff
+            if text_foff is not None:
+                for va_start, va_end, file_off in self.layout.va_maps:
+                    if file_off <= text_foff < file_off + (va_end - va_start):
+                        text_start_va = va_start + (text_foff - file_off)
+                        for start, end in self.layout.android_rela_ranges:
+                            text_va = _android_rela_text_base(
+                                self.data,
+                                start,
+                                end,
+                                pcln_va,
+                                expected_fn_va,
+                                text_start_va,
+                                va_end,
+                            )
+                            if text_va is not None:
+                                text_off = self.layout.va_to_foff(text_va)
+                                if text_off is not None:
+                                    return text_off
+                        break
         return self.layout.text_foff
 
     def _lookup_name_offset(self, name_off: int) -> tuple[int, int] | None:
