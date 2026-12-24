@@ -4688,6 +4688,8 @@ def _login_store_file(blob: bytes) -> str:
     """Replace file-based classic tokens for App/Extension and CLI; keep .agybak copies."""
     slots = _login_paths()
     staged: list[tuple[dict[str, str], str]] = []
+    # Map each changed path to its backup, or None for a newly installed token.
+    originals: dict[str, str | None] = {}
     try:
         for paths in slots:
             folder = os.path.dirname(paths["token"])
@@ -4712,17 +4714,32 @@ def _login_store_file(blob: bytes) -> str:
         for paths, tmp in staged:
             for path in paths.values():
                 if os.path.lexists(path):
-                    os.replace(path, _unique_backup_path(path, stamp))
+                    backup = _unique_backup_path(path, stamp)
+                    os.replace(path, backup)
+                    originals[path] = backup
             os.replace(tmp, paths["token"])
-    except BaseException:
+            originals.setdefault(paths["token"], None)
+        _set_unified_session_flag(False)
+    except BaseException as exc:
+        failed = []
+        for path, backup in reversed(originals.items()):
+            try:
+                if backup is None:
+                    os.unlink(path)
+                else:
+                    os.replace(backup, path)
+            except OSError as error:
+                failed.append(f"{backup or path}: {error}")
         for _, tmp in staged:
-            if os.path.lexists(tmp):
-                try:
-                    os.unlink(tmp)
-                except OSError:
-                    pass
+            try:
+                os.unlink(tmp)
+            except FileNotFoundError:
+                pass
+            except OSError as error:
+                failed.append(f"{tmp}: {error}")
+        if failed:
+            raise OSError(f"{exc} (login rollback incomplete: {', '.join(failed)})") from exc
         raise
-    _set_unified_session_flag(False)
     return " and ".join(paths["token"] for paths in slots)
 
 

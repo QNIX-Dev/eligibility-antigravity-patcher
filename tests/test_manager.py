@@ -1873,6 +1873,48 @@ class AccountAndUsageTests(unittest.TestCase):
         self.assertEqual(cancelled_calls, [True])
         self.assertNotIn("cancelled", session.loading)
 
+    def test_file_login_rolls_back_partial_replacement(self):
+        replace = os.replace
+        for failure in ("backup", "install", "first login", "shared flag", "restore"):
+            with (self.subTest(failure=failure), tempfile.TemporaryDirectory() as home,
+                  mock.patch.object(manager.os.path, "expanduser", return_value=home)):
+                app, cli = manager._login_paths()
+                originals = {manager._unified_session_flag_path(): b""}
+                for idx, slot in enumerate((app, cli)):
+                    os.makedirs(os.path.dirname(slot["token"]), exist_ok=True)
+                    for key, path in slot.items():
+                        if failure != "first login" or key != "token":
+                            originals[path] = f"old {idx} {key}".encode()
+                for path, data in originals.items():
+                    _write(path, data)
+
+                def flaky_replace(src, dst):
+                    if failure == "backup" and src == cli["token"]:
+                        raise OSError("backup failed")
+                    if failure == "restore" and dst == cli["flag"]:
+                        raise OSError("restore failed")
+                    if (failure in ("install", "first login", "restore")
+                            and dst == cli["token"] and src.endswith(".tmp")):
+                        raise OSError("install failed")
+                    return replace(src, dst)
+
+                remove = OSError("flag failed") if failure == "shared flag" else os.remove
+                with (mock.patch.object(manager.os, "replace", side_effect=flaky_replace),
+                      mock.patch.object(manager.os, "remove", side_effect=remove),
+                      self.assertRaises(OSError) as caught):
+                    manager._login_store_file(b"fixture")
+
+                files = {os.path.join(root, name) for root, _, names in os.walk(home) for name in names}
+                if failure == "restore":
+                    self.assertIn("rollback", str(caught.exception))
+                    self.assertEqual(str(caught.exception.__cause__), "install failed")
+                    backup, = (path for path in files if path.startswith(cli["flag"] + manager.BAK))
+                    originals[backup] = originals.pop(cli["flag"])
+                self.assertEqual(files, set(originals))
+                for path, expected in originals.items():
+                    with open(path, "rb") as handle:
+                        self.assertEqual(handle.read(), expected)
+
     def test_login_writes_file_slot_on_linux(self):
         grant = {"access_token": "fixture-access-new", "refresh_token": "fixture-refresh-new"}
         with tempfile.TemporaryDirectory() as tmp:
