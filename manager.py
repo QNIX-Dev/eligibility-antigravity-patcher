@@ -59,6 +59,8 @@ _WIN_ERROR_LOCK_VIOLATION = 33
 _PE_SCN_MEM_EXECUTE = 0x20000000
 _ELF_PT_LOAD = 1
 _ELF_PF_X = 1
+_ELF_SHT_RELA = 4
+_ELF_SHT_ANDROID_RELA = 0x60000002
 _MACHO_LC_SEGMENT_64 = 0x19
 _MACHO_S_ATTR_PURE_INSTRUCTIONS = 0x80000000
 _MACHO_S_ATTR_SOME_INSTRUCTIONS = 0x00000400
@@ -746,6 +748,7 @@ class _BinaryLayout(NamedTuple):
     pcln_candidates: tuple[tuple[int, int], ...]
     data_ranges: tuple[tuple[int, int], ...]
     rela_ranges: tuple[tuple[int, int], ...]
+    android_rela_ranges: tuple[tuple[int, int], ...] = ()
 
     def va_to_foff(self, va: int) -> int | None:
         for va_start, va_end, file_off in self.va_maps:
@@ -856,6 +859,7 @@ def _elf_binary_layout(data: bytes | mmap.mmap) -> _BinaryLayout | None:
     pcln_items: list[tuple[bytes, int, int]] = []
     data_items: list[tuple[bytes, int, int]] = []
     rela_ranges: list[tuple[int, int]] = []
+    android_rela_ranges: list[tuple[int, int]] = []
     if (
         e_shoff
         and e_shnum
@@ -881,8 +885,10 @@ def _elf_binary_layout(data: bytes | mmap.mmap) -> _BinaryLayout | None:
                 name = bytes(data[shstr_off + sh_name:shstr_end if nul == -1 else nul])
             if name == b".text":
                 text_foff = sh_offset
-            if sh_type == 4:  # SHT_RELA
+            if sh_type == _ELF_SHT_RELA:
                 rela_ranges.append((sh_offset, end))
+            elif sh_type == _ELF_SHT_ANDROID_RELA:
+                android_rela_ranges.append((sh_offset, end))
             if name in _ELF_PCLN_SECTIONS:
                 pcln_items.append((name, sh_offset, end))
             if name in _ELF_DATA_SECTIONS:
@@ -900,7 +906,12 @@ def _elf_binary_layout(data: bytes | mmap.mmap) -> _BinaryLayout | None:
         else tuple(writable_loads)
     )
     return _BinaryLayout(
-        tuple(va_maps), text_foff, pcln_candidates, data_ranges, tuple(rela_ranges)
+        tuple(va_maps),
+        text_foff,
+        pcln_candidates,
+        data_ranges,
+        tuple(rela_ranges),
+        tuple(android_rela_ranges),
     )
 
 
@@ -1136,7 +1147,112 @@ class _GoPclntab:
                             if text_off is not None:
                                 return text_off
                     pos = hit + 1
+            # Android PIE ELF SHT_ANDROID_RELA (APS2 packed relocations) initializing firstmoduledata.
+            for start, end in self.layout.android_rela_ranges:
+                text_va = self._resolve_aps2_text_va(start, end, pcln_va, expected_fn_va, expected_pcln_va)
+                if text_va is not None:
+                    text_off = self.layout.va_to_foff(text_va)
+                    if text_off is not None:
+                        return text_off
         return self.layout.text_foff
+
+    def _resolve_aps2_text_va(
+        self, start: int, end: int, pcln_va: int, expected_fn_va: int, expected_pcln_va: int
+    ) -> int | None:
+        """Scan an Android APS2 packed RELA section for firstmoduledata.text."""
+        if end - start < 6 or self.data[start:start + 4] != b"APS2":
+            return None
+        buf = bytes(self.data[start:end])
+        size = len(buf)
+        small_va_ranges: list[tuple[int, int]] = []
+        for d_start, d_end in self.layout.data_ranges:
+            if d_end - d_start <= 65536:
+                d_va = self.layout.foff_to_va(d_start)
+                if d_va is not None:
+                    small_va_ranges.append((d_va, d_va + (d_end - d_start)))
+
+        def iter_aps2() -> Iterator[tuple[int, int]]:
+            pos = 4
+
+            def sleb128() -> int:
+                nonlocal pos
+                res = 0
+                shift = 0
+                while True:
+                    if pos >= size:
+                        raise ValueError("truncated APS2")
+                    b = buf[pos]
+                    pos += 1
+                    res |= (b & 0x7F) << shift
+                    shift += 7
+                    if (b & 0x80) == 0:
+                        if b & 0x40:
+                            res -= 1 << shift
+                        return res
+
+            num_relocs = sleb128()
+            reloc_offset = sleb128()
+            if num_relocs <= 0:
+                return
+            reloc_addend = 0
+            count = 0
+            while count < num_relocs:
+                group_size = sleb128()
+                group_flags = sleb128()
+                if group_size < 0 or count + group_size > num_relocs:
+                    raise ValueError("invalid APS2 group")
+                by_info = bool(group_flags & 1)
+                by_delta = bool(group_flags & 2)
+                by_addend = bool(group_flags & 4)
+                has_addend = bool(group_flags & 8)
+                group_delta = sleb128() if by_delta else 0
+                if by_info:
+                    sleb128()
+                if has_addend and by_addend:
+                    reloc_addend += sleb128()
+                elif not has_addend:
+                    reloc_addend = 0
+                for _ in range(group_size):
+                    reloc_offset += group_delta if by_delta else sleb128()
+                    if not by_info:
+                        sleb128()
+                    if has_addend and not by_addend:
+                        reloc_addend += sleb128()
+                    yield reloc_offset, reloc_addend
+                count += group_size
+
+        try:
+            # APS2 groups relocations by stride/type, so offsets are not monotonic.
+            base_hits: set[int] = set()
+            fn_hits: set[int] = set()
+            pcln_hits: set[int] = set()
+            small_relocs: dict[int, int] = {}
+            for ro, ra in iter_aps2():
+                if ra == pcln_va:
+                    base_hits.add(ro)
+                elif ra == expected_fn_va:
+                    fn_hits.add(ro)
+                elif ra == expected_pcln_va:
+                    pcln_hits.add(ro)
+                for va_s, va_e in small_va_ranges:
+                    if va_s <= ro < va_e:
+                        small_relocs[ro] = ra
+                        break
+            targets = {
+                base + 176
+                for base in base_hits
+                if (base + 8) in fn_hits and (base + 104) in pcln_hits
+            }
+            for target_ro in targets:
+                if target_ro in small_relocs:
+                    return small_relocs[target_ro]
+            if targets:
+                for ro, ra in iter_aps2():
+                    if ro in targets:
+                        return ra
+        except ValueError:
+            return None
+        return None
 
     def _lookup_name_offset(self, name_off: int) -> tuple[int, int] | None:
         if self.text_base is None:

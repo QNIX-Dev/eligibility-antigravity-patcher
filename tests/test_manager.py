@@ -210,6 +210,79 @@ def _minimal_go_elf(funcs, code, machine=0x3E):
     return bytes(image)
 
 
+def _encode_sleb128(value):
+    out = bytearray()
+    while True:
+        byte = value & 0x7F
+        value >>= 7
+        if (value == 0 and (byte & 0x40) == 0) or (value == -1 and (byte & 0x40) != 0):
+            out.append(byte)
+            return bytes(out)
+        out.append(byte | 0x80)
+
+
+def _minimal_go_android_elf(funcs, code, crt_pad=0x100):
+    """Build an Android ARM64 PIE ELF with CRT padding before Go text and APS2 .rela.dyn."""
+    pcln = _build_gopclntab(funcs, arch="arm64")
+    fn_off = struct.unpack_from("<Q", pcln, 32)[0]
+    pcln_tbl_off = struct.unpack_from("<Q", pcln, 64)[0]
+    text_off = 0x100
+    go_text_off = text_off + crt_pad
+    text_size = max(0x40, (crt_pad + len(code) + 0x1F) & ~0x1F)
+    ro_off = text_off + text_size
+    ro_size = max(0x40, (len(pcln) + 0x1F) & ~0x1F)
+    mod_off = ro_off + ro_size
+    mod_size = 0x200
+    # Emit non-monotonic APS2 groups (delta 176 before deltas 0/8/104) like LLD on Android.
+    aps2 = bytearray(b"APS2")
+    aps2.extend(_encode_sleb128(4))             # num_relocs
+    aps2.extend(_encode_sleb128(0))             # init reloc_offset
+    # Group 1: 1 reloc at mod_off + 176 -> go_text_off (flags: by_info|has_addend = 9)
+    aps2.extend(_encode_sleb128(1))
+    aps2.extend(_encode_sleb128(9))
+    aps2.extend(_encode_sleb128(0x403))         # R_AARCH64_RELATIVE
+    aps2.extend(_encode_sleb128(mod_off + 176))
+    aps2.extend(_encode_sleb128(go_text_off))
+    # Group 2: 3 relocs at mod_off + 0, +8, +104 (flags: by_info|has_addend = 9)
+    aps2.extend(_encode_sleb128(3))
+    aps2.extend(_encode_sleb128(9))
+    aps2.extend(_encode_sleb128(0x403))
+    prev_off, prev_add = mod_off + 176, go_text_off
+    for off, add in ((mod_off, ro_off), (mod_off + 8, ro_off + fn_off), (mod_off + 104, ro_off + pcln_tbl_off)):
+        aps2.extend(_encode_sleb128(off - prev_off))
+        aps2.extend(_encode_sleb128(add - prev_add))
+        prev_off, prev_add = off, add
+    rela_off = mod_off + mod_size
+    rela_size = (len(aps2) + 0xF) & ~0xF
+    shstr = b"\0.text\0.rodata\0.go.module\0.rela.dyn\0.shstrtab\0"
+    shstr_off = rela_off + rela_size
+    shoff = (shstr_off + len(shstr) + 7) & ~7
+    image = bytearray(shoff + 6 * 64)
+    image[:6] = b"\x7fELF\x02\x01"
+    struct.pack_into("<H", image, 18, 0xB7)     # EM_AARCH64
+    struct.pack_into("<Q", image, 32, 64)       # e_phoff
+    struct.pack_into("<Q", image, 40, shoff)    # e_shoff
+    struct.pack_into("<HHHHH", image, 54, 56, 2, 64, 6, 5)
+    struct.pack_into("<IIQQQQ", image, 64, 1, 5, text_off, text_off, text_off, text_size)
+    struct.pack_into("<IIQQQQ", image, 64 + 56, 1, 6, ro_off, ro_off, ro_off, shstr_off - ro_off)
+    image[text_off:go_text_off] = b"\x1f\x20\x03\xd5" * (crt_pad // 4)
+    image[go_text_off:go_text_off + len(code)] = code
+    image[ro_off:ro_off + len(pcln)] = pcln
+    image[rela_off:rela_off + len(aps2)] = aps2
+    image[shstr_off:shstr_off + len(shstr)] = shstr
+    sections = (
+        (0, 0, 0, 0, 0, 0),
+        (shstr.index(b".text\0"), 1, 6, text_off, text_off, text_size),
+        (shstr.index(b".rodata\0"), 1, 2, ro_off, ro_off, ro_size),
+        (shstr.index(b".go.module\0"), 1, 3, mod_off, mod_off, mod_size),
+        (shstr.index(b".rela.dyn\0"), manager._ELF_SHT_ANDROID_RELA, 2, rela_off, rela_off, len(aps2)),
+        (shstr.index(b".shstrtab\0"), 3, 0, 0, shstr_off, len(shstr)),
+    )
+    for idx, (nm, typ, flg, addr, off, sz) in enumerate(sections):
+        struct.pack_into("<IIQQQQ", image, shoff + idx * 64, nm, typ, flg, addr, off, sz)
+    return bytes(image)
+
+
 def _minimal_go_macho(funcs, code, cputype=0x0100000C):
     arch = "arm64" if cputype == 0x0100000C else "x64"
     pcln = _build_gopclntab(funcs, arch=arch)
@@ -438,6 +511,7 @@ class SignatureAndFormatTests(unittest.TestCase):
             ("pe", "arm64", 0x140001000, lambda f, c: (_minimal_go_pe(f, c, 0xAA64), 0x200)),
             ("elf", "x64", 0x100, lambda f, c: (_minimal_go_elf(f, c, 0x3E), 0x100)),
             ("elf", "arm64", 0x100, lambda f, c: (_minimal_go_elf(f, c, 0xB7), 0x100)),
+            ("android_elf", "arm64", 0x200, lambda f, c: (_minimal_go_android_elf(f, c), 0x200)),
             ("macho", "x64", 0x200, lambda f, c: (_minimal_go_macho(f, c, 0x01000007), 0x200)),
             ("macho", "arm64", 0x200, lambda f, c: (_minimal_go_macho(f, c, 0x0100000C), 0x200)),
         )
