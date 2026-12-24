@@ -963,6 +963,39 @@ class TransactionAndBackupTests(unittest.TestCase):
                 with open(path + manager.BAK, "rb") as f:
                     self.assertEqual(f.read(), updated)
 
+    def test_macos_resigned_shared_binary_requires_exact_reproduction(self):
+        original = bytes(self._shared_binary("arm64")) + b"vendor signature"
+        with (tempfile.TemporaryDirectory() as tmp,
+              mock.patch.object(manager.sys, "platform", "darwin"),
+              contextlib.redirect_stdout(io.StringIO())):
+            path = os.path.join(tmp, "agy")
+            _write(path, original)
+            self.assertTrue(manager.gate_patch(path, manager.CLI_GATE, "CLI"))
+            with open(path, "rb") as f:
+                modified = f.read()
+            bak = path + manager.BAK
+            for signature in (b"adhoc", b"A" * len(b"vendor signature")):
+                def sign(candidate):
+                    self.assertNotIn(candidate, (path, bak))
+                    with open(candidate, "rb") as f:
+                        self.assertEqual(f.read(), modified)
+                    _write(candidate, signed)
+
+                signed = modified[:-len(b"vendor signature")] + signature
+                _write(path, signed)
+                with (self.subTest(size=len(signed)),
+                      mock.patch.object(manager, "_mac_codesign_verify") as verify,
+                      mock.patch.object(manager, "_mac_codesign", side_effect=sign)):
+                    self.assertEqual(manager.make_backup(path, binary=True), bak)
+                    verify.side_effect = OSError("invalid vendor signature")
+                    self.assertFalse(manager._binary_backup_matches(path, bak))
+                    verify.side_effect = None
+                    _write(path, signed[:-1] + b"!")
+                    with self.assertRaises(OSError):
+                        manager.make_backup(path, binary=True)
+                    with open(bak, "rb") as f:
+                        self.assertEqual(f.read(), original)
+
     def test_shared_binary_rejects_invalid_backup_tampered_target_and_bad_arm64(self):
         # Missing, mismatched, or already-patched backup refused on second gate
         for kind in ("missing", "mismatched", "already_patched"):
@@ -1991,7 +2024,8 @@ class AccountAndUsageTests(unittest.TestCase):
                 self.assertNotIn(secret, out.getvalue())
 
             # Linux read-only system binary must not be misclassified as busy; running /proc match must be.
-            fake_bin = os.path.join(tmp, "language_server")
+            # Resolve macOS /var aliases before mocking /proc readlink calls.
+            fake_bin = os.path.join(os.path.realpath(tmp), "language_server")
             _write(fake_bin, b"bin")
             with (mock.patch.object(manager.os, "name", "posix"),
                   mock.patch.object(manager.sys, "platform", "linux"),

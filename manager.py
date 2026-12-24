@@ -214,15 +214,47 @@ def _has_any_binary_patch(path: str) -> bool:
         return False
 
 
+def _same_span(
+    first: bytes | mmap.mmap, second: bytes | mmap.mmap, start: int, end: int
+) -> bool:
+    while start < end:
+        stop = min(start + _IO_CHUNK_SIZE, end)
+        if first[start:stop] != second[start:stop]:
+            return False
+        start = stop
+    return True
+
+
+def _mac_matches_resigned_backup(
+    path: str, saved: bytes | mmap.mmap, replacements: Sequence[tuple[int, bytes]]
+) -> bool:
+    """Reproduce the signed result privately, without ignoring any Mach-O bytes."""
+    with tempfile.TemporaryDirectory(prefix="agy-verify-") as temp:
+        expected = os.path.join(temp, "expected")
+        with open(expected, "xb") as output:
+            output.write(saved)
+        _mac_codesign_verify(expected)
+        with open(expected, "r+b") as output:
+            for offset, fix in replacements:
+                output.seek(offset)
+                output.write(fix)
+            _fsync_file(output)
+        _mac_codesign(expected)
+        return _files_equal(expected, path)
+
+
 def _binary_backup_matches(path: str, bak: str) -> bool:
     """Recognize a pristine backup plus only our known binary replacements."""
     replacements: list[tuple[int, bytes]] = []
     try:
         ranges, arch = executable_info(bak)
         current_ranges, current_arch = executable_info(path)
-        if arch != current_arch or os.path.getsize(path) != os.path.getsize(bak):
+        if arch != current_arch or ranges != current_ranges:
             return False
         with mapped(bak) as saved, mapped(path) as current:
+            can_resign = sys.platform == "darwin" and saved[:4] in _MACHO_EXECUTABLE_MAGICS
+            if len(saved) != len(current) and not can_resign:
+                return False
             saved_cache: dict[str, _GoPclntab | None] = {}
             current_cache: dict[str, _GoPclntab | None] = {}
             for gate in _unique_binary_gates():
@@ -241,22 +273,20 @@ def _binary_backup_matches(path: str, bak: str) -> bool:
                     return False
                 if current_state == "patched":
                     replacements.extend(_spec_edits(offset, matched_gate))
-        if not replacements:
-            return False
-        pos = 0
-        with open(bak, "rb") as saved_file, open(path, "rb") as current_file:
-            while chunk := saved_file.read(_IO_CHUNK_SIZE):
-                expected = bytearray(chunk)
-                chunk_end = pos + len(chunk)
-                for offset, fix in replacements:
-                    start = max(offset, pos)
-                    end = min(offset + len(fix), chunk_end)
-                    if start < end:
-                        expected[start - pos:end - pos] = fix[start - offset:end - offset]
-                if current_file.read(len(chunk)) != expected:
+            if not replacements:
+                return False
+            pos = 0
+            identical = len(saved) == len(current)
+            for offset, fix in sorted(replacements):
+                end = offset + len(fix)
+                if offset < pos or end > len(saved) or current[offset:end] != fix:
                     return False
-                pos = chunk_end
-        return True
+                identical = identical and _same_span(saved, current, pos, offset)
+                pos = end
+            if identical and _same_span(saved, current, pos, len(saved)):
+                return True
+            # codesign can resize __LINKEDIT and rewrite the load commands.
+            return can_resign and _mac_matches_resigned_backup(path, saved, replacements)
     except (LookupError, OSError, ValueError):
         return False
 
