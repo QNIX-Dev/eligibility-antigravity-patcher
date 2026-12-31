@@ -550,9 +550,36 @@ class SignatureAndFormatTests(unittest.TestCase):
                 state2, got_off2, spec2 = manager.CLI_UNIFIED_LOGIN_GATE.resolve(bytes(mixed), ranges, arch=arch)
                 self.assertEqual((state2, got_off2, spec2), ("patched", exp[0][0], spec))
 
-        # Verify register and stack-offset resilience (e.g., disp8 [rsp+0x78] and w3/x0 [sp,#0x80]).
+        # Verify register, stack-offset, and x64 JCC-alignment NOP resilience
+        # (e.g., disp8 [rsp+0x78], agy 1.6.6/1.6.7 `66 90` before `je`, and w3/x0 [sp,#0x80]).
         alt_x64 = bytes.fromhex("80780800740d488b54247848895060") + b"\x90" * 4 + b"\xc3"
         self.assertEqual(manager._scan_validator_x64_code(alt_x64, 0), ("unpatched", 0, b"\xc6\x40\x08\x01\x90\x90"))
+        jcc_nop_val = (
+            bytes.fromhex("80780800 6690 7447 488b942498000000 48895060")
+            + b"\x90" * 0x40
+            + b"\xc3"
+        )
+        jcc_nop_fix = bytes.fromhex("c6400801 6690 9090")
+        self.assertEqual(manager._scan_validator_x64_code(jcc_nop_val, 0), ("unpatched", 0, jcc_nop_fix))
+        self.assertEqual(
+            manager._scan_validator_x64_code(jcc_nop_fix + jcc_nop_val[len(jcc_nop_fix):], 0),
+            ("patched", 0, jcc_nop_fix),
+        )
+        for bad_gap in (b"\x66\x90", b"\x66\x90\x90", b"\x0f\x1f\x40\x00"):
+            with self.subTest(bad_val_gap=bad_gap.hex()):
+                bad_val = bytes.fromhex("c6400801") + bad_gap + bytes.fromhex("488b942498000000 48895060") + b"\xc3"
+                with self.assertRaises(manager.SignatureNotFound):
+                    manager._scan_validator_x64_code(bad_val, 0)
+        cli_nop = (
+            bytes.fromhex("4885c9 7410 80790800 6690 7508 4889c8 e800000000")
+            + b"\xc3"
+        )
+        cli_nop_fix = bytes.fromhex("4885c990")
+        self.assertEqual(manager._scan_cli_x64_code(cli_nop, 0, 0x15), ("unpatched", 5, cli_nop_fix))
+        self.assertEqual(
+            manager._scan_cli_x64_code(cli_nop[:5] + cli_nop_fix + cli_nop[9:], 0, 0x15),
+            ("patched", 5, cli_nop_fix),
+        )
         alt_arm64 = struct.pack("<IIIII", 0x39402003, 0x36000063, 0xA94813E3, 0xA9061003, 0xD65F03C0)
         self.assertEqual(
             manager._scan_validator_arm64_code(alt_arm64, 0),

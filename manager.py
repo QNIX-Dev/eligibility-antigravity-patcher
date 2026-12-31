@@ -1851,8 +1851,8 @@ def _scan_cli_x64_code(
 ) -> tuple[str, int, bytes]:
     """Locate CLI eligibility gate inside handleAuthResult.func1 (x64).
 
-    Matches: test reg,reg ; je eligible ; (cmp byte[reg+8],0 | test reg,reg ; nop*) ;
-    jne eligible ; [mov rax,reg] ; [nop*] ; call IneligibilityFromResult.
+    Matches: test reg,reg ; [nop*] ; je eligible ; (cmp byte[reg+8],0 | test reg,reg ; nop*) ;
+    [nop*] ; jne eligible ; [mov rax,reg] ; [nop*] ; call IneligibilityFromResult.
     Verifies je/jne share the same eligible target and call resolves to IneligibilityFromResult.
     """
     matches: list[tuple[str, int, bytes]] = []
@@ -1870,7 +1870,7 @@ def _scan_cli_x64_code(
         reg = low + (8 if rex == 0x4D else 0)
         if reg not in _X64_BASE_REGS:
             continue
-        je = _read_x64_jcc(code, pos + 3, 0x74, 0x84)
+        je = _read_x64_jcc(code, _skip_x64_nops(code, pos + 3), 0x74, 0x84)
         if je is None:
             continue
         cmp_pos, je_target = je
@@ -1889,7 +1889,7 @@ def _scan_cli_x64_code(
             state = "patched"
         else:
             continue
-        jne = _read_x64_jcc(code, cmp_pos + len(cmp_bytes), 0x75, 0x85)
+        jne = _read_x64_jcc(code, _skip_x64_nops(code, cmp_pos + len(cmp_bytes)), 0x75, 0x85)
         if jne is None:
             continue
         after_jne, jne_target = jne
@@ -2051,8 +2051,8 @@ def _match_x64_token_attach(code: bytes, pos: int, base_reg: int) -> int | None:
 def _scan_validator_x64_code(code: bytes, func_start: int) -> tuple[str, int, bytes]:
     """Locate PersonalAuthValidator.Validate gate (x64, register & stack-offset agnostic).
 
-    Matches: cmp byte[reg+8],0 ; je skip ; mov tmp,[rsp+disp] ; mov [reg+0x60],tmp
-    -> mov byte[reg+8],1 ; nop*jump_len (forces hasValidAuth=true and falls through).
+    Matches: cmp byte[reg+8],0 ; [nop*] ; je skip ; mov tmp,[rsp+disp] ; mov [reg+0x60],tmp
+    -> mov byte[reg+8],1 ; [nop*] ; nop*jump_len (forces hasValidAuth=true and falls through).
     """
     matches: list[tuple[str, int, bytes]] = []
     limit = len(code)
@@ -2077,32 +2077,38 @@ def _scan_validator_x64_code(code: bytes, func_start: int) -> tuple[str, int, by
         if reg not in _X64_BASE_REGS:
             continue
         if op == 0x80 and (modrm & 0xF8) == 0x78 and code[imm_off:imm_off + 2] == b"\x08\x00":
-            je = _read_x64_jcc(code, pos + prefix_len, 0x74, 0x84)
+            jcc_pos = _skip_x64_nops(code, pos + prefix_len)
+            je = _read_x64_jcc(code, jcc_pos, 0x74, 0x84)
             if je is None:
                 continue
             after_jcc, je_target = je
             after_store = _match_x64_token_attach(code, after_jcc, reg)
             if after_store is None or not (after_store <= je_target < limit):
                 continue
-            jump_len = after_jcc - (pos + prefix_len)
+            nop_pad = bytes(code[pos + prefix_len:jcc_pos])
+            jump_len = after_jcc - jcc_pos
             mov_head = (
                 bytes((0x41, 0xC6, 0x40 | low, 0x08, 0x01))
                 if reg_hi
                 else bytes((0xC6, 0x40 | low, 0x08, 0x01))
             )
-            matches.append(("unpatched", func_start + pos, mov_head + b"\x90" * jump_len))
+            matches.append(("unpatched", func_start + pos, mov_head + nop_pad + b"\x90" * jump_len))
         elif op == 0xC6 and (modrm & 0xF8) == 0x40 and code[imm_off:imm_off + 2] == b"\x08\x01":
-            for jump_len in (2, 6):
-                after_nops = pos + prefix_len + jump_len
-                if code[pos + prefix_len:after_nops] != b"\x90" * jump_len:
-                    continue
-                if _match_x64_token_attach(code, after_nops, reg) is not None:
-                    matches.append((
-                        "patched",
-                        func_start + pos,
-                        bytes(code[pos:after_nops]),
-                    ))
-                    break
+            after_nops = _skip_x64_nops(code, pos + prefix_len, max_bytes=22)
+            gap = bytes(code[pos + prefix_len:after_nops])
+            valid_gap = any(
+                len(gap) >= jump_len
+                and len(gap) - jump_len <= 16
+                and gap.endswith(b"\x90" * jump_len)
+                and _skip_x64_nops(gap[:-jump_len], 0, max_bytes=16) == len(gap) - jump_len
+                for jump_len in (2, 6)
+            )
+            if valid_gap and _match_x64_token_attach(code, after_nops, reg) is not None:
+                matches.append((
+                    "patched",
+                    func_start + pos,
+                    bytes(code[pos:after_nops]),
+                ))
     return _require_unique_scan(matches)
 
 
