@@ -777,6 +777,34 @@ class CliAndWrapperTests(unittest.TestCase):
                         self.assertEqual(manager.resolve("extension", None), ext)
                         which.assert_not_called()
 
+        with self.subTest(target="app_linux_remote_server"), tempfile.TemporaryDirectory() as home:
+            remote_old = os.path.join(home, ".antigravity-server", "bin", "2.9.0", "language_server")
+            remote_rc = os.path.join(home, ".antigravity-server", "bin", "2.43.1-rc.1", "language_server")
+            remote_new = os.path.join(home, ".antigravity-server", "bin", "2.43.1", "language_server")
+            remote_other = os.path.join(home, ".antigravity-server", "bin", "2.10.0", "language_server")
+            # Give older version a newer mtime (e.g., after patching) to verify semver takes priority.
+            for ts, path in ((40, remote_old), (30, remote_rc), (20, remote_other), (10, remote_new)):
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                _write(path, b"fixture")
+                os.utime(path, (ts, ts))
+            expected_remote = [remote_new, remote_rc, remote_other, remote_old]
+            with (mock.patch.object(manager.os, "name", "posix"),
+                  mock.patch.object(manager.sys, "platform", "linux"),
+                  mock.patch.object(manager.os.path, "expanduser", return_value=home),
+                  mock.patch.object(manager, "_posix_find", return_value=[])):
+                self.assertEqual(manager.app_default_bins(), expected_remote)
+                self.assertEqual(manager.resolve("app", None), remote_new)
+                self.assertEqual(manager.resolve("app", remote_old), remote_old)
+            native_app = os.path.join(home, "antigravity", "resources", "bin", "language_server")
+            os.makedirs(os.path.dirname(native_app), exist_ok=True)
+            _write(native_app, b"fixture")
+            with (mock.patch.object(manager.os, "name", "posix"),
+                  mock.patch.object(manager.sys, "platform", "linux"),
+                  mock.patch.object(manager.os.path, "expanduser", return_value=home),
+                  mock.patch.object(manager, "_posix_find", return_value=[native_app])):
+                self.assertEqual(manager.app_default_bins(), [native_app, *expected_remote])
+                self.assertEqual(manager.resolve("app", None), native_app)
+
     def test_shell_wrappers_resolve_safely_and_block_unrecognized(self):
         with (tempfile.TemporaryDirectory(prefix="agy wrap ") as tmp,
               mock.patch.object(manager.subprocess, "run", side_effect=AssertionError("wrapper executed"))):

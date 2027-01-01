@@ -2617,15 +2617,57 @@ def extension_default_paths() -> list[str]:
     return _dedup_newest([os.path.join(os.path.expanduser("~"), ".gemini", "bin", _bin("agy"))])
 
 
+_SEMVER_RE = re.compile(r"^v?(\d+(?:\.\d+)*)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$")
+
+
+def _remote_server_version_key(
+    path: str,
+) -> tuple[int, tuple[int, ...], int, tuple[tuple[int, int | str], ...], float]:
+    version = os.path.basename(os.path.dirname(path))
+    try:
+        mtime = os.path.getmtime(path)
+    except OSError:
+        mtime = 0.0
+    match = _SEMVER_RE.fullmatch(version)
+    if not match:
+        return (0, (), 0, (), mtime)
+    nums = tuple(int(part) for part in match.group(1).split("."))
+    pre = match.group(2)
+    if pre is None:
+        return (1, nums, 1, (), mtime)
+    pre_parts: tuple[tuple[int, int | str], ...] = tuple(
+        (0, int(tok)) if tok.isdigit() else (1, tok)
+        for tok in pre.split(".")
+    )
+    return (1, nums, 0, pre_parts, mtime)
+
+
+def _antigravity_server_bins() -> list[str]:
+    home = glob.escape(os.path.expanduser("~"))
+    pattern = os.path.join(home, ".antigravity-server", "bin", "*", "language_server")
+    hits = [path for path in glob.glob(pattern) if os.path.isfile(path)]
+    hits.sort(key=_remote_server_version_key, reverse=True)
+    return hits
+
+
 def app_default_bins() -> list[str]:
     if os.name == "nt":
         return find_marker(os.path.join("resources", "bin", "language_server.exe"))
-    rel = (
-        os.path.join("Contents", "Resources", "bin", "language_server")
-        if sys.platform == "darwin"
-        else os.path.join("resources", "bin", "language_server")
-    )
-    return _posix_find(rel, "antigravity")
+    if sys.platform == "darwin":
+        return _posix_find(
+            os.path.join("Contents", "Resources", "bin", "language_server"), "antigravity"
+        )
+    native = _posix_find(os.path.join("resources", "bin", "language_server"), "antigravity")
+    remote = _antigravity_server_bins()
+    if not remote:
+        return native
+    seen = {os.path.normcase(os.path.realpath(path)) for path in native}
+    for path in remote:
+        key = os.path.normcase(os.path.realpath(path))
+        if key not in seen:
+            seen.add(key)
+            native.append(path)
+    return native
 
 
 # IDE
